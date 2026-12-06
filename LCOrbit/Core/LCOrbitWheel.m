@@ -107,11 +107,12 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
     _facingLeft = (center.x > bounds.size.width * 0.5);
 
     UIEdgeInsets safe = hostView.safeAreaInsets;
-    CGFloat minSafeY = MAX(52.0, safe.top + 36.0);
-    CGFloat maxSafeY = bounds.size.height - MAX(44.0, safe.bottom + 36.0);
+    BOOL landscape = (bounds.size.width > bounds.size.height + 1.0);
+    CGFloat minSafeY = MAX(landscape ? 24.0 : 52.0, safe.top + (landscape ? 18.0 : 36.0));
+    CGFloat maxSafeY = bounds.size.height - MAX(landscape ? 24.0 : 44.0, safe.bottom + (landscape ? 18.0 : 36.0));
     CGFloat clampedY = WClamp(center.y, minSafeY, MAX(minSafeY, maxSafeY));
-    CGFloat edgeX = _facingLeft ? (bounds.size.width - MAX(10.0, safe.right + 6.0))
-                                : MAX(10.0, safe.left + 6.0);
+    // 圆心紧贴物理触发边缘，防止全面屏横屏对称 safeAreaInsets 把转盘圆心往内推偏离微珠
+    CGFloat edgeX = _facingLeft ? (bounds.size.width - 8.0) : 8.0;
     _center = CGPointMake(edgeX, clampedY);
 
     NSUInteger count = _items.count;

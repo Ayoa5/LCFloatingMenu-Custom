@@ -31,7 +31,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.1.1"
+#define FM_MENU_VERSION @"1.1.2"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -2455,18 +2455,33 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
     BOOL landscape=(b.size.width > b.size.height + 1.0);
     UIEdgeInsets safe=self.window.safeAreaInsets;
     CGFloat w=self.orbWidth,h=self.orbHeight;
-    // 横屏时如果停靠侧存在灵动岛/刘海安全区（>24pt），自动向内贴合安全边避免微珠被灵动岛吞掉
-    CGFloat sideInset=0;
-    if(landscape) {
-        CGFloat edgeSafe=self.left ? safe.left : safe.right;
-        if(edgeSafe > 24.0) sideInset = MAX(0, edgeSafe - 10.0);
-    }
-    CGFloat x=self.left ? sideInset : (b.size.width - w - sideInset);
-    CGFloat top=MAX(landscape ? 16.0 : 25.0, safe.top + 6.0);
-    CGFloat bottom=MAX(landscape ? 18.0 : 24.0, safe.bottom + 8.0);
+    // 无论横竖屏，微珠始终紧贴物理屏幕最边缘（全面屏横屏左右 safeAreaInsets 对称上报 ~59pt，
+    // 若按安全区水平内缩会导致微珠在无灵动岛一侧悬空飘在视频点赞/操作栏上）
+    CGFloat x=self.left ? 0 : (b.size.width - w);
+    CGFloat top=MAX(landscape ? 14.0 : 25.0, safe.top + 6.0);
+    CGFloat bottom=MAX(landscape ? 16.0 : 24.0, safe.bottom + 8.0);
     CGFloat latest=b.size.height-h-bottom;
     CGFloat ratio=landscape ? Clamp(self.orbYLandscape,.15,.85) : Clamp(self.orbY,.10,.90);
     CGFloat y=latest<top?MAX(0,(b.size.height-h)*.5):Clamp(b.size.height*ratio-h*.5,top,latest);
+    // 仅当横屏且停靠在“物理上确实存在灵动岛/刘海”的那一侧时，垂直避开中央灵动岛禁区，绝不水平悬空
+    if(landscape) {
+        UIInterfaceOrientation io = UIInterfaceOrientationUnknown;
+        if(@available(iOS 13.0,*)) io = self.window.windowScene.interfaceOrientation;
+        BOOL notchOnThisSide = (self.left && io == UIInterfaceOrientationLandscapeRight && safe.left > 24.0)
+                            || (!self.left && io == UIInterfaceOrientationLandscapeLeft && safe.right > 24.0);
+        if(notchOnThisSide && latest > top) {
+            CGFloat mid = b.size.height * 0.5;
+            CGFloat islandHalf = 74.0;
+            CGFloat orbMid = y + h * 0.5;
+            if(fabs(orbMid - mid) < islandHalf + h * 0.5) {
+                CGFloat aboveY = mid - islandHalf - h - 6.0;
+                CGFloat belowY = mid + islandHalf + 6.0;
+                if(orbMid < mid && aboveY >= top) y = aboveY;
+                else if(belowY <= latest) y = belowY;
+                else if(aboveY >= top) y = aboveY;
+            }
+        }
+    }
     return CGRectMake(x,y,w,h);
 }
 // One native glass shell owns the foreground via contentView. Rows and tools
@@ -7205,12 +7220,8 @@ static BOOL sHasAttemptedAutoLaunch=NO;
     CGFloat minY = safe.top + (landscape ? 42.0 : 88.0);
     CGFloat maxY = b.size.height - safe.bottom - (landscape ? 42.0 : 88.0) - hotH;
     CGFloat midY = (maxY < minY) ? (b.size.height - hotH) * 0.5 : Clamp(b.size.height * 0.5 - hotH * 0.5, minY, maxY);
-    CGFloat sideInset = 0;
-    if(landscape) {
-        CGFloat edgeSafe = self.left ? safe.left : safe.right;
-        if(edgeSafe > 24.0) sideInset = MAX(0, edgeSafe - 10.0);
-    }
-    CGFloat x = self.left ? sideInset : (b.size.width - hotW - sideInset);
+    // 紧贴物理屏幕边缘中段，避免横屏对称 safeAreaInsets 导致隐形热区飘到视频操作栏上误触
+    CGFloat x = self.left ? 0 : (b.size.width - hotW);
 
     UIControl *spot = [[UIControl alloc] initWithFrame:CGRectMake(x, midY, hotW, hotH)];
     spot.backgroundColor = UIColor.clearColor;

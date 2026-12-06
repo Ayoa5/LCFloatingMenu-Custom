@@ -58,7 +58,7 @@ assert "[target sendActionsForControlEvents:UIControlEventTouchUpInside]" in src
 assert "return !overRow;" in src, "the settings long press must yield to the scrub lens only over the app rows"
 assert "box.tag=9233;" in src, "app icons must be findable so the scrub can enlarge the one under the lens"
 assert "drawer.transform=CGAffineTransformMakeScale(sx,sy)" not in src, "drawer must retain full-sized content during motion"
-assert "(self.left?safe.left:safe.right)+(small?0:10)" in src, "drawer must dock to visible safe edge"
+assert "small?0:((self.left?safe.left:safe.right)+10)" in src, "drawer must dock flush to physical edge matching orb X-axis"
 assert "button.userInteractionEnabled=!self.isOpen" in src, "hidden bead must not intercept drawer taps"
 assert "self.dismissLayer.userInteractionEnabled=NO" in src, "closing transition must not accept duplicate taps"
 assert 'recentAppsFirst' in src and 'recentOpenedAppKeys' in src, "opt-in recently opened ordering must persist separate from manual order"

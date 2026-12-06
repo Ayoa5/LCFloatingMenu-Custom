@@ -31,7 +31,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.1.2"
+#define FM_MENU_VERSION @"1.1.3"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -4520,7 +4520,9 @@ static void FMDrawAppIcon(UIView *box,NSDictionary *app,CGFloat size,BOOL curren
             (unsigned long)(compact?compactActions:2),(unsigned long)appCount]);
     }
     CGFloat visualW=pw*actualScale, visualH=ph*actualScale;
-    CGFloat edgeInset=(self.left?safe.left:safe.right)+(small?0:10);
+    // 侧边抽屉（small）与微珠始终锁定在同一物理屏幕边缘（edgeInset = 0），
+    // 确保形变动画 dx == 0、侧边凹弧紧贴屏幕边缘、横屏展开/收起零横跳零卡顿
+    CGFloat edgeInset=small?0:((self.left?safe.left:safe.right)+10);
     CGFloat centerX=self.left?(edgeInset+visualW*.5):(bounds.size.width-edgeInset-visualW*.5);
     CGFloat topY=small?Clamp(CGRectGetMidY(self.orb.frame)-visualH*.48,
                           safeTop,bounds.size.height-safeBottom-visualH)

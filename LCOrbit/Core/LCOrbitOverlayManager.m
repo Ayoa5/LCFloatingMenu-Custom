@@ -9,6 +9,20 @@
     return target==self?nil:target;
 }
 @end
+// 基于 iOS 原生 secureTextEntry 图层实现防截屏/录屏隐身，同时保持空白区域 100% 触摸穿透、绝不抢占焦点
+@interface LCOrbitSecurePassThroughField : UITextField @end
+@implementation LCOrbitSecurePassThroughField
+- (BOOL)canBecomeFirstResponder { return NO; }
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    for (UIView *sub in self.subviews.reverseObjectEnumerator) {
+        if (sub.hidden || sub.alpha <= 0.01) continue;
+        CGPoint p = [self convertPoint:point toView:sub];
+        UIView *hit = [sub hitTest:p withEvent:event];
+        if (hit && hit != sub && hit != self) return hit;
+    }
+    return nil;
+}
+@end
 @interface LCOrbitPassThroughWindow : UIWindow @end
 @implementation LCOrbitPassThroughWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
@@ -46,15 +60,21 @@
 @implementation LCOrbitOverlayManager {
     UIWindow *_window;
     NSMutableDictionary<NSString *,UIView *> *_modules;
+    NSMutableDictionary<NSString *,LCOrbitSecurePassThroughField *> *_secureFields;
 }
 - (instancetype)init {
-    if((self=[super init])) _modules=[NSMutableDictionary dictionary];
+    if((self=[super init])) {
+        _modules=[NSMutableDictionary dictionary];
+        _secureFields=[NSMutableDictionary dictionary];
+    }
     return self;
 }
 - (UIWindow *)window { return _window; }
 - (void)clearScene {
     for(UIView *layer in _modules.allValues) [layer removeFromSuperview];
     [_modules removeAllObjects];
+    for(UIView *field in _secureFields.allValues) [field removeFromSuperview];
+    [_secureFields removeAllObjects];
     _window.hidden=YES;
     _window.rootViewController=nil;
     _window=nil;
@@ -102,16 +122,69 @@
        frame.size.width<=0 || frame.size.height<=0) return;
     if(!CGRectEqualToRect(_window.frame,frame)) _window.frame=frame;
     CGRect bounds=_window.rootViewController.view.bounds;
-    if(isfinite(bounds.size.width) && isfinite(bounds.size.height) && bounds.size.width>0 && bounds.size.height>0)
-        for(UIView *layer in _modules.allValues) if(!CGRectEqualToRect(layer.frame,bounds)) layer.frame=bounds;
+    if(isfinite(bounds.size.width) && isfinite(bounds.size.height) && bounds.size.width>0 && bounds.size.height>0) {
+        for(LCOrbitSecurePassThroughField *field in _secureFields.allValues) {
+            if(!CGRectEqualToRect(field.frame,bounds)) field.frame=bounds;
+            UIView *host=field.subviews.firstObject;
+            if(host && !CGRectEqualToRect(host.frame,field.bounds)) host.frame=field.bounds;
+        }
+        for(UIView *layer in _modules.allValues) {
+            CGRect targetBounds=layer.superview ? layer.superview.bounds : bounds;
+            if(!CGRectEqualToRect(layer.frame,targetBounds)) layer.frame=targetBounds;
+        }
+    }
 }
 - (void)unmountModule:(NSString *)identifier {
     UIView *layer=_modules[identifier];
     [layer removeFromSuperview];
     [_modules removeObjectForKey:identifier];
+    LCOrbitSecurePassThroughField *field=_secureFields[identifier];
+    [field removeFromSuperview];
+    [_secureFields removeObjectForKey:identifier];
     if(_modules.count==0) [self clearScene];
 }
 - (void)setModule:(NSString *)identifier visible:(BOOL)visible {
     _modules[identifier].hidden=!visible;
+}
+- (void)setModule:(NSString *)identifier hideInScreenshot:(BOOL)hidden {
+    if(!_window || !identifier.length) return;
+    UIView *layer=_modules[identifier];
+    UIView *root=_window.rootViewController.view;
+    if(!layer || !root) return;
+    LCOrbitSecurePassThroughField *existing=_secureFields[identifier];
+    if(hidden) {
+        if(existing && layer.superview==existing.subviews.firstObject) return;
+        LCOrbitSecurePassThroughField *field=existing;
+        if(!field) {
+            field=[[LCOrbitSecurePassThroughField alloc] initWithFrame:root.bounds];
+            field.secureTextEntry=YES;
+            field.enabled=NO;
+            field.userInteractionEnabled=YES;
+            field.backgroundColor=UIColor.clearColor;
+            field.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+            [root addSubview:field];
+            [field layoutIfNeeded];
+            _secureFields[identifier]=field;
+        }
+        UIView *secureHost=field.subviews.firstObject;
+        if(secureHost) {
+            secureHost.userInteractionEnabled=YES;
+            secureHost.frame=field.bounds;
+            secureHost.autoresizingMask=UIViewAutoresizingFlexibleWidth|UIViewAutoresizingFlexibleHeight;
+            [layer removeFromSuperview];
+            layer.frame=secureHost.bounds;
+            [secureHost addSubview:layer];
+        } else {
+            // 降级兜底：若系统未暴露安全子容器则保持原普通承载，绝不丢视图
+            [field removeFromSuperview];
+            [_secureFields removeObjectForKey:identifier];
+        }
+    } else if(existing) {
+        [layer removeFromSuperview];
+        layer.frame=root.bounds;
+        [root addSubview:layer];
+        [existing removeFromSuperview];
+        [_secureFields removeObjectForKey:identifier];
+    }
 }
 @end

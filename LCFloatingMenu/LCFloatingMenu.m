@@ -31,7 +31,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.1.4"
+#define FM_MENU_VERSION @"1.2.0"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -389,7 +389,17 @@ static UIUserInterfaceStyle FMSystemAppearance(void) {
     if(FMValidStyle(style)) FMLastResolvedSystemStyle=style;
     return FMLastResolvedSystemStyle;
 }
+static NSInteger FMCurrentAppAppearanceMode(void) {
+    NSString *gid = GuestID();
+    if(!gid.length || !BoolPref([@"override." stringByAppendingString:gid], NO)) return 0;
+    id v = FMStaged[Pref([@"appAppearance." stringByAppendingString:gid])]
+        ?: [HostDefaults() objectForKey:Pref([@"appAppearance." stringByAppendingString:gid])];
+    return [v isKindOfClass:NSNumber.class] ? [v integerValue] : 0;
+}
 static UIUserInterfaceStyle FMMenuAppearance(void) {
+    NSInteger appMode = FMCurrentAppAppearanceMode();
+    if(appMode == 1) return UIUserInterfaceStyleLight;
+    if(appMode == 2) return UIUserInterfaceStyleDark;
     NSInteger mode=[HostDefaults() integerForKey:Pref(@"appearanceMode")];
     return mode==1?UIUserInterfaceStyleLight:mode==2?UIUserInterfaceStyleDark:FMSystemAppearance();
 }
@@ -2144,6 +2154,11 @@ static void FMPopItems(NSArray<NSDictionary *> *items,NSArray<UIView *> *divider
 @property(nonatomic,assign) NSUInteger holdGeneration;
 @property(nonatomic,copy) NSArray<NSDictionary *> *wheelItems;
 @property(nonatomic,strong) id keepAliveObserver;
+@property(nonatomic,strong) id keyboardShowObserver;
+@property(nonatomic,strong) id keyboardHideObserver;
+@property(nonatomic,assign) CGFloat keyboardTopY;
+@property(nonatomic,assign) CGRect lastLayoutBounds;
+@property(nonatomic,assign) UIEdgeInsets lastLayoutSafeInsets;
 @property(nonatomic,strong) NSTimer *orbFadeTimer;
 @property(nonatomic,assign) BOOL orbFaded;
 @property(nonatomic,assign) CGFloat orbNormalAlpha;
@@ -2224,6 +2239,9 @@ static void FMPopItems(NSArray<NSDictionary *> *items,NSArray<UIView *> *divider
 - (void)fm_switchToPreviousApp;
 - (void)fm_updateStatusPillInPanel:(UIView *)panel;
 - (void)fm_applyScenePreset:(UISegmentedControl *)control;
+- (void)fm_applyAppAppearanceMode:(UISegmentedControl *)control;
+- (void)fm_handleKeyboardNotification:(NSNotification *)note;
+- (void)fm_syncScreenshotProtection;
 - (UIView *)fm_labeledSliderRowWithTitle:(NSString *)title key:(NSString *)key min:(float)min max:(float)max def:(float)def tag:(NSInteger)tag format:(NSString *)fmt;
 - (NSString *)fm_formatSliderValue:(float)value forTag:(NSInteger)tag;
 @end
@@ -2363,6 +2381,19 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
             if(weakSelf.isOpen && weakSelf.panel) [weakSelf fm_updateStatusPillInPanel:weakSelf.panel];
         }];
     }
+    if(!self.keyboardShowObserver) {
+        __weak typeof(self) weakSelf=self;
+        self.keyboardShowObserver=[NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardWillChangeFrameNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            [weakSelf fm_handleKeyboardNotification:note];
+        }];
+    }
+    if(!self.keyboardHideObserver) {
+        __weak typeof(self) weakSelf=self;
+        self.keyboardHideObserver=[NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardWillHideNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            [weakSelf fm_handleKeyboardNotification:note];
+        }];
+    }
+    [self fm_syncScreenshotProtection];
     self.page=@"apps";
     self.apps=InstalledAppsCached();
     [self rememberCurrentApp];
@@ -2441,12 +2472,27 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
     if(!isfinite(sceneBounds.size.width) || !isfinite(sceneBounds.size.height) ||
        sceneBounds.size.width<=0 || sceneBounds.size.height<=0) return;
     [self.orbitContext.overlays updateFrame];
+    UIEdgeInsets curSafe=self.window.safeAreaInsets;
+    BOOL boundsSame=CGRectEqualToRect(self.lastLayoutBounds, sceneBounds);
+    BOOL safeSame=UIEdgeInsetsEqualToEdgeInsets(self.lastLayoutSafeInsets, curSafe);
+    self.lastLayoutBounds=sceneBounds;
+    self.lastLayoutSafeInsets=curSafe;
     if(self.settingsWindow) {
-        self.settingsWindow.frame=sceneBounds;
-        [self updateSettingsContent];
-    } else {
-        [self draw];
+        if(!CGRectEqualToRect(self.settingsWindow.frame, sceneBounds)) {
+            self.settingsWindow.frame=sceneBounds;
+            [self updateSettingsContent];
+        }
+        return;
     }
+    // 增量布局优化：若尺寸与方向未变化，仅平滑更新微珠坐标避免重复销毁重建毛玻璃造成闪烁
+    if(boundsSame && !self.isOpen && self.orb) {
+        if(!safeSame) {
+            self.orb.frame=[self orbFrame];
+            if(self.edgeHotspot) [self fm_installEdgeHotspot];
+        }
+        return;
+    }
+    [self draw];
 }
 - (CGFloat)orbWidth { return FMHandleFrameSize(FMOrbHandleMetrics(FMOrbHandleIsCapsule())).width; }
 - (CGFloat)orbHeight { return FMHandleFrameSize(FMOrbHandleMetrics(FMOrbHandleIsCapsule())).height; }
@@ -2481,6 +2527,10 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
                 else if(aboveY >= top) y = aboveY;
             }
         }
+    }
+    // 键盘弹出自动避让：将微珠温柔托举到键盘上方，不遮挡右侧退格/回车键
+    if(BoolPref(@"keyboardAvoidance", YES) && self.keyboardTopY > 0 && (y + h) > (self.keyboardTopY - 12.0)) {
+        y = MAX(top, self.keyboardTopY - h - 12.0);
     }
     return CGRectMake(x,y,w,h);
 }
@@ -2938,6 +2988,7 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
     if(self.settingsWindow) { [self updateSettingsContent]; return; }
     BOOL visible=[LCOrbitMultitask shouldShowFloatingMenu];
     [self.orbitContext.overlays setModule:@"FloatingMenu" visible:visible];
+    [self fm_syncScreenshotProtection];
     if(!visible) {
         self.isOpen=NO;
         [self removePanel];
@@ -5428,8 +5479,10 @@ static void FMDrawAppIcon(UIView *box,NSDictionary *app,CGFloat size,BOOL curren
         [self spacer:s size:10];
         UIView *swHideLand=[self switchRowWithTitle:@"横屏时自动隐藏微珠" key:@"hideOrbLandscape" defaultValue:NO tag:30];
         UIView *swHideManual=[self switchRowWithTitle:@"隐藏微珠" key:@"orbHidden" defaultValue:NO tag:31];
+        UIView *swKeyboardAvoid=[self switchRowWithTitle:@"键盘弹出自动避让" key:@"keyboardAvoidance" defaultValue:YES tag:37];
+        UIView *swShotHide=[self switchRowWithTitle:@"截屏与录屏时微珠隐身" key:@"hideInScreenshot" defaultValue:NO tag:38];
         UIView *resetPosRow=[self rowForTitle:@"一键复位微珠位置" icon:@"arrow.counterclockwise.circle" height:50 action:@selector(fm_resetOrbPosition)];
-        UIView *hideCard=FMCreateGroupedCard(@[swHideLand,swHideManual,resetPosRow],16);
+        UIView *hideCard=FMCreateGroupedCard(@[swHideLand,swHideManual,swKeyboardAvoid,swShotHide,resetPosRow],16);
         if(hideCard) [s addArrangedSubview:hideCard];
         [self note:@"隐藏后轻点停靠边缘中段（避开底角防误触）即可唤回微珠；转回竖屏也会自动恢复。" in:s];
         [self spacer:s size:14];
@@ -5457,8 +5510,9 @@ static void FMDrawAppIcon(UIView *box,NSDictionary *app,CGFloat size,BOOL curren
         // 启动时自动打开上次退出或使用的页面（若在 LC 主页退出则停留在主页，在子 App 退出则打开子 App）
         UIView *sw7=[self switchRowWithTitle:@"启动上次选择的页面" key:@"autoLaunchLastApp" defaultValue:NO tag:26];
         UIView *sw5=[self switchRowWithTitle:@"切换前二次确认" key:@"confirm" defaultValue:YES tag:2];
+        UIView *swSmartConfirm=[self switchRowWithTitle:@"多任务切 App 免确认秒切" key:@"smartSkipConfirm" defaultValue:YES tag:39];
         UIView *sw6=[self switchRowWithTitle:@"显示重启按钮" key:@"showRestart" defaultValue:YES tag:3];
-        UIView *appCard=FMCreateGroupedCard(@[sw4,sw7,sw5,sw6],16);
+        UIView *appCard=FMCreateGroupedCard(@[sw4,sw7,sw5,swSmartConfirm,sw6],16);
         if(appCard) [s addArrangedSubview:appCard];
     } else if([category isEqualToString:@"compatibility"]) {
         [self compatibilityPage:s];
@@ -5533,6 +5587,10 @@ static void FMDrawAppIcon(UIView *box,NSDictionary *app,CGFloat size,BOOL curren
     [self rememberCurrentApp];
 }
 - (void)scheduleAppearanceCheck {
+    if(@available(iOS 17.0,*)) {
+        // iOS 17+ 已注册原生 registerForTraitChanges: 监听，无需每 2 秒轮询唤醒主线程，显著省电
+        if(self.appearanceRegistration) return;
+    }
     if(self.appearancePollScheduled || !self.window || !self.orbitContext ||
        UIApplication.sharedApplication.applicationState!=UIApplicationStateActive) return;
     self.appearancePollScheduled=YES;
@@ -6527,7 +6585,13 @@ static UIImage *FMCreateWinterSnowImage(FMSnowflakeStyle style) {
     [presetSeg addTarget:self action:@selector(fm_applyScenePreset:) forControlEvents:UIControlEventValueChanged];
     [self addRow:presetSeg height:34 to:s];
     [self spacer:s size:4];
-    [self section:@"外观与位置" sub:nil in:s];
+    [self section:@"外观与位置" sub:@"可将视频/游戏类 App 设为始终深色，避免白天浅色模式下弹出刺眼白板。" in:s];
+    UISegmentedControl *appAppearSeg=[[UISegmentedControl alloc] initWithItems:@[@"跟随全局",@"始终浅色",@"始终深色"]];
+    appAppearSeg.selectedSegmentIndex=(NSInteger)Clamp(FMCurrentAppAppearanceMode(),0,2);
+    appAppearSeg.selectedSegmentTintColor=FMAccent();
+    [appAppearSeg addTarget:self action:@selector(fm_applyAppAppearanceMode:) forControlEvents:UIControlEventValueChanged];
+    [self addRow:appAppearSeg height:34 to:s];
+    [self spacer:s size:4];
     [self settingSlider:s title:@"当前 App 微珠透明度" key:[@"appAlpha." stringByAppendingString:GuestID()] min:.20 max:1 def:FloatPref(@"idleAlpha",.72) tag:12];
     [self settingSwitch:s title:@"双击展开（游戏防误触）" key:[@"doubleTap." stringByAppendingString:GuestID()] defaultValue:NO tag:8];
     [self spacer:s size:4];
@@ -6595,10 +6659,21 @@ static UIImage *FMCreateWinterSnowImage(FMSnowflakeStyle style) {
         case 34:key=@"keepAliveEnabled";break;
         case 35:key=@"keepAliveWatchdog";break;
         case 36:key=@"wheelIncludePrevApp";break;
+        case 37:key=@"keyboardAvoidance";break;
+        case 38:key=@"hideInScreenshot";break;
+        case 39:key=@"smartSkipConfirm";break;
         case 4:key=AppPref();break;
         default:return;
     }
     SetPref(key,@(sw.isOn));
+    if(sw.tag==38) {
+        [self fm_syncScreenshotProtection];
+        FMLog(@"screenshot-protection",sw.isOn?@"on":@"off");
+    }
+    if(sw.tag==37) {
+        if(!sw.isOn) self.keyboardTopY=0;
+        [self draw];
+    }
     if(sw.tag==34 || sw.tag==35) {
         [[LCOrbitKeepAlive shared] refreshConfiguration];
         FMLog(@"keepalive-config",[NSString stringWithFormat:@"tag=%ld on=%d",(long)sw.tag,(int)sw.isOn]);
@@ -7000,7 +7075,10 @@ static BOOL sHasAttemptedAutoLaunch=NO;
 - (void)confirmTitle:(NSString *)title action:(void (^)(void))action cancellation:(void (^)(void))cancel {
     BOOL independent=BoolPref([@"override." stringByAppendingString:GuestID()],NO);
     BOOL confirm=independent?BoolPref(AppPref(),BoolPref(@"confirm",YES)):BoolPref(@"confirm",YES);
-    if(!confirm) {action();return;}
+    // 多任务模式下切换普通 App 不会销毁当前进程：开启智能免确认时直接秒切，保留单任务/重启/关闭等高风险确认
+    BOOL harmlessMultitaskSwitch = !independent && BoolPref(@"smartSkipConfirm", YES) &&
+        [LCOrbitMultitask isEnabled] && [title hasPrefix:@"切换到 "] && ![title containsString:@"SideStore"];
+    if(!confirm || harmlessMultitaskSwitch) {action();return;}
     UIAlertController *alert=[UIAlertController alertControllerWithTitle:title
         message:([LCOrbitMultitask isEnabled] && ![title containsString:@"SideStore"])?
             @"将打开或切回目标任务，其他任务继续保留。":@"经典单任务切换会结束当前 App 的内存状态；请先保存进度。"
@@ -7560,20 +7638,70 @@ static BOOL sHasAttemptedAutoLaunch=NO;
     if(!gid.length) return;
     SetPref([@"scenePreset." stringByAppendingString:gid], @(idx));
     if(idx == 1) {
-        // 游戏防误触：独立设置 + 双击展开 + 低透明度 0.32 + 常亮 + 横屏自动隐藏
+        // 游戏防误触：独立设置 + 双击展开 + 低透明度 0.32 + 常亮 + 横屏自动隐藏 + 始终深色烟熏玻璃
         SetPref([@"override." stringByAppendingString:gid], @YES);
         SetPref([@"doubleTap." stringByAppendingString:gid], @YES);
         SetPref([@"appAlpha." stringByAppendingString:gid], @(0.32));
+        SetPref([@"appAppearance." stringByAppendingString:gid], @2);
     } else if(idx == 2) {
-        // 视频沉浸：独立设置 + 单击展开 + 低透明度 0.30 + 常亮 + 左横屏自适应
+        // 视频沉浸：独立设置 + 单击展开 + 低透明度 0.30 + 常亮 + 左横屏自适应 + 始终深色烟熏玻璃
         SetPref([@"override." stringByAppendingString:gid], @YES);
         SetPref([@"doubleTap." stringByAppendingString:gid], @NO);
         SetPref([@"appAlpha." stringByAppendingString:gid], @(0.30));
+        SetPref([@"appAppearance." stringByAppendingString:gid], @2);
     }
     FMHaptic(UIImpactFeedbackStyleLight, .45);
     FMLog(@"scene-preset", [NSString stringWithFormat:@"guest=%@ preset=%ld", gid, (long)idx]);
     [self syncScreenAwakeState];
+    [self refreshSystemAppearance];
     [self refreshUI];
+}
+
+- (void)fm_applyAppAppearanceMode:(UISegmentedControl *)control {
+    NSInteger mode = (NSInteger)Clamp(control.selectedSegmentIndex, 0, 2);
+    NSString *gid = GuestID();
+    if(!gid.length) return;
+    if(mode != 0) SetPref([@"override." stringByAppendingString:gid], @YES);
+    SetPref([@"appAppearance." stringByAppendingString:gid], @(mode));
+    FMHaptic(UIImpactFeedbackStyleLight, .40);
+    FMLog(@"app-appearance", [NSString stringWithFormat:@"guest=%@ mode=%ld", gid, (long)mode]);
+    [self refreshSystemAppearance];
+    [self refreshUI];
+}
+
+- (void)fm_syncScreenshotProtection {
+    if(!self.orbitContext) return;
+    [self.orbitContext.overlays setModule:@"FloatingMenu" hideInScreenshot:BoolPref(@"hideInScreenshot", NO)];
+}
+
+- (void)fm_handleKeyboardNotification:(NSNotification *)note {
+    if(!self.window || !BoolPref(@"keyboardAvoidance", YES)) return;
+    BOOL hiding = [note.name isEqualToString:UIKeyboardWillHideNotification];
+    CGFloat nextTop = 0;
+    if(!hiding) {
+        NSValue *frameVal = note.userInfo[UIKeyboardFrameEndUserInfoKey];
+        if(frameVal) {
+            CGRect kbScreen = [frameVal CGRectValue];
+            CGRect kbWin = [self.window convertRect:kbScreen fromWindow:nil];
+            CGFloat winH = self.window.bounds.size.height;
+            if(kbWin.size.height > 40.0 && kbWin.origin.y < winH - 20.0) {
+                nextTop = kbWin.origin.y;
+            }
+        }
+    }
+    if(fabs(self.keyboardTopY - nextTop) < 1.0) return;
+    self.keyboardTopY = nextTop;
+    if(!self.orb || self.isOpen || _isPanning || _morphActive) return;
+    NSTimeInterval dur = [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if(dur <= 0 || dur > 0.6) dur = 0.25;
+    CGRect target = [self orbFrame];
+    if(UIAccessibilityIsReduceMotionEnabled()) {
+        self.orb.frame = target;
+    } else {
+        [UIView animateWithDuration:dur delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+            self.orb.frame = target;
+        } completion:nil];
+    }
 }
 
 - (NSString *)fm_formatSliderValue:(float)value forTag:(NSInteger)tag {
@@ -9267,6 +9395,9 @@ static UIView *FMDockCard(UIStackView *rows) {
     ]];
     self.stack=stack;
     FMBeginPreferenceSnapshot();
+    [self addPresetsCard];
+    UILabel *advTitle=FMDockLabelWithWeight(@"高级几何与动画微调（点击分组按需展开）",12.5,UIFontWeightSemibold,FMThemeColor(FMColorSecondary));
+    [self.stack addArrangedSubview:advTitle];
     for(NSInteger group=0;group<FMDockGroupCount;group++) [self addGroup:(FMDockGroup)group];
     [self addResetCard];
     FMEndPreferenceSnapshot();
@@ -9411,6 +9542,148 @@ static UIView *FMDockCard(UIStackView *rows) {
 }
 
 // ---- groups
+- (UIControl *)presetTileTitle:(NSString *)title subtitle:(NSString *)subtitle symbol:(NSString *)symbol tag:(NSInteger)tag {
+    UIControl *tile=[UIControl new];
+    tile.tag=tag;
+    tile.translatesAutoresizingMaskIntoConstraints=NO;
+    tile.layer.cornerRadius=14;
+    tile.layer.cornerCurve=kCACornerCurveContinuous;
+    tile.backgroundColor=[FMThemeColor(FMColorText) colorWithAlphaComponent:FMMenuDark()?.08:.05];
+    tile.layer.borderWidth=0.6;
+    tile.layer.borderColor=[FMThemeColor(FMColorBorder) colorWithAlphaComponent:.28].CGColor;
+    [tile.heightAnchor constraintEqualToConstant:62].active=YES;
+
+    UIImageSymbolConfiguration *cfg=[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    UIImageView *iv=[[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbol withConfiguration:cfg]];
+    iv.tintColor=FMAccent();
+    iv.contentMode=UIViewContentModeScaleAspectFit;
+    iv.translatesAutoresizingMaskIntoConstraints=NO;
+    iv.userInteractionEnabled=NO;
+
+    UILabel *tl=FMDockLabelWithWeight(title,14,UIFontWeightSemibold,FMThemeColor(FMColorText));
+    tl.translatesAutoresizingMaskIntoConstraints=NO;
+    tl.userInteractionEnabled=NO;
+    UILabel *sl=FMDockLabelWithWeight(subtitle,11,UIFontWeightRegular,FMThemeColor(FMColorSecondary));
+    sl.translatesAutoresizingMaskIntoConstraints=NO;
+    sl.userInteractionEnabled=NO;
+
+    [tile addSubview:iv];
+    [tile addSubview:tl];
+    [tile addSubview:sl];
+    [NSLayoutConstraint activateConstraints:@[
+        [iv.leadingAnchor constraintEqualToAnchor:tile.leadingAnchor constant:12],
+        [iv.centerYAnchor constraintEqualToAnchor:tile.centerYAnchor],
+        [iv.widthAnchor constraintEqualToConstant:22],
+        [tl.leadingAnchor constraintEqualToAnchor:iv.trailingAnchor constant:8],
+        [tl.trailingAnchor constraintLessThanOrEqualToAnchor:tile.trailingAnchor constant:-8],
+        [tl.topAnchor constraintEqualToAnchor:tile.topAnchor constant:12],
+        [sl.leadingAnchor constraintEqualToAnchor:tl.leadingAnchor],
+        [sl.trailingAnchor constraintLessThanOrEqualToAnchor:tile.trailingAnchor constant:-8],
+        [sl.topAnchor constraintEqualToAnchor:tl.bottomAnchor constant:2]
+    ]];
+    [tile addTarget:self action:@selector(applyDockPreset:) forControlEvents:UIControlEventTouchUpInside];
+    return tile;
+}
+- (void)addPresetsCard {
+    UIStackView *box=[UIStackView new];
+    box.axis=UILayoutConstraintAxisVertical;
+    box.spacing=10;
+    box.layoutMargins=UIEdgeInsetsMake(14,14,14,14);
+    box.layoutMarginsRelativeArrangement=YES;
+
+    UILabel *hdr=FMDockLabelWithWeight(@"一键外观预设",15.5,UIFontWeightSemibold,FMThemeColor(FMColorText));
+    UILabel *sub=FMDockLabelWithWeight(@"点选即套用黄金比例，下方细碎滑块默认折叠不扰屏",12,UIFontWeightRegular,FMThemeColor(FMColorSecondary));
+    [box addArrangedSubview:hdr];
+    [box addArrangedSubview:sub];
+
+    UIStackView *row1=[[UIStackView alloc] initWithArrangedSubviews:@[
+        [self presetTileTitle:@"灵动细条" subtitle:@"精致胶囊 · 标准玻璃" symbol:@"capsule.portrait.fill" tag:0],
+        [self presetTileTitle:@"优雅水滴" subtitle:@"贴边水滴 · 拉动展开" symbol:@"drop.fill" tag:1]
+    ]];
+    row1.axis=UILayoutConstraintAxisHorizontal;
+    row1.distribution=UIStackViewDistributionFillEqually;
+    row1.spacing=10;
+
+    UIStackView *row2=[[UIStackView alloc] initWithArrangedSubviews:@[
+        [self presetTileTitle:@"紧凑图标坞" subtitle:@"单列图标 · 透明玻璃" symbol:@"square.grid.2x2.fill" tag:2],
+        [self presetTileTitle:@"极简隐身" subtitle:@"超细低透 · 观影防扰" symbol:@"eye.slash.fill" tag:3]
+    ]];
+    row2.axis=UILayoutConstraintAxisHorizontal;
+    row2.distribution=UIStackViewDistributionFillEqually;
+    row2.spacing=10;
+
+    [box addArrangedSubview:row1];
+    [box addArrangedSubview:row2];
+    [self.stack addArrangedSubview:FMDockCard(box)];
+}
+- (void)applyDockPreset:(UIControl *)sender {
+    FMCommitStagedPreferences();
+    BOOL showOpenPreview = NO;
+    switch(sender.tag) {
+        case 0: // 灵动细条
+            SetPref(@"orbHandleStyle",@"capsule");
+            SetPref(@"orbDropletPull",@NO);
+            SetPref(@"orbHandleReach",@(18));
+            SetPref(@"orbHandleLength",@(72));
+            SetPref(@"orbCapsuleCorner",@(0.90));
+            SetPref(@"orbScale",@(1.0));
+            SetPref(@"idleAlpha",@(0.72));
+            SetPref(@"idleFade",@YES);
+            SetPref(@"fadeDelay",@(5));
+            SetPref(@"fadedOpacity",@(0.22));
+            SetPref(@"compactMode",@NO);
+            SetPref(@"menuClearGlass",@NO);
+            break;
+        case 1: // 优雅水滴
+            SetPref(@"orbHandleStyle",@"droplet");
+            SetPref(@"orbDropletPull",@YES);
+            SetPref(@"orbHandleReach",@(22));
+            SetPref(@"orbDropletCurve",@(1.0));
+            SetPref(@"orbDropletExtend",@(1.05));
+            SetPref(@"orbSoftness",@(1.05));
+            SetPref(@"orbScale",@(1.0));
+            SetPref(@"idleAlpha",@(0.78));
+            SetPref(@"idleFade",@YES);
+            SetPref(@"fadeDelay",@(5));
+            SetPref(@"fadedOpacity",@(0.24));
+            SetPref(@"compactMode",@NO);
+            SetPref(@"menuClearGlass",@NO);
+            break;
+        case 2: // 紧凑图标坞
+            SetPref(@"orbHandleStyle",@"capsule");
+            SetPref(@"orbDropletPull",@NO);
+            SetPref(@"orbHandleReach",@(20));
+            SetPref(@"orbHandleLength",@(76));
+            SetPref(@"idleAlpha",@(0.72));
+            SetPref(@"compactMode",@YES);
+            SetPref(@"menuCompactIconSize",@(42));
+            SetPref(@"menuClearGlass",@YES);
+            showOpenPreview = YES;
+            break;
+        case 3: // 极简隐身
+            SetPref(@"orbHandleStyle",@"capsule");
+            SetPref(@"orbDropletPull",@NO);
+            SetPref(@"orbHandleReach",@(14));
+            SetPref(@"orbHandleLength",@(62));
+            SetPref(@"orbCapsuleCorner",@(0.95));
+            SetPref(@"orbGlowBrightness",@(0.08));
+            SetPref(@"idleAlpha",@(0.38));
+            SetPref(@"idleFade",@YES);
+            SetPref(@"fadeDelay",@(3));
+            SetPref(@"fadedOpacity",@(0.12));
+            SetPref(@"compactMode",@NO);
+            SetPref(@"menuClearGlass",@YES);
+            break;
+        default: return;
+    }
+    FMHaptic(UIImpactFeedbackStyleMedium,.48);
+    FMLog(@"dock-preset",[NSString stringWithFormat:@"preset=%ld",(long)sender.tag]);
+    self.openGroup=-1; // 套用预设后保持高级微调收起
+    [self rebuild];
+    self.stateControl.selectedSegmentIndex=showOpenPreview?1:0;
+    [self.preview setOpen:showOpenPreview animated:YES];
+    if(self.dockSettingsChanged) self.dockSettingsChanged();
+}
 - (void)addGroup:(FMDockGroup)group {
     UIStackView *rows=[UIStackView new];
     rows.axis=UILayoutConstraintAxisVertical;

@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable UIView *)mountModule:(NSString *)identifier inScene:(UIWindowScene *)scene;
 - (void)unmountModule:(NSString *)identifier;
 - (void)setModule:(NSString *)identifier visible:(BOOL)visible;
+- (void)setModule:(NSString *)identifier hideInScreenshot:(BOOL)hidden;
 - (void)updateFrame;
 @end
 NS_ASSUME_NONNULL_END

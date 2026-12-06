@@ -1,0 +1,6 @@
+dist/
+.DS_Store
+*.bak*
+.omx/
+__pycache__/
+*.pyc

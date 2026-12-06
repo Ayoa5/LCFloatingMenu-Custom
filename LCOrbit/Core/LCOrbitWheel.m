@@ -14,15 +14,30 @@ static inline CGFloat WClamp(CGFloat v, CGFloat lo, CGFloat hi) {
     return fmax(lo, fmin(hi, v));
 }
 
-/// 构造一段圆角闭合扇环路径（顺时针从 startAngle 到 endAngle）
-static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
-                                              CGFloat innerR,
-                                              CGFloat outerR,
-                                              CGFloat startAngle,
-                                              CGFloat endAngle) {
+/// 构造两端带完美相切半圆端帽的圆润弧形胶囊路径（彻底告别尖锐平切角）
+/// startAngle < endAngle，沿顺时针方向从 startAngle 扫到 endAngle
+static UIBezierPath *WCreateRoundedArcPillPath(CGPoint center,
+                                               CGFloat radius,
+                                               CGFloat halfThickness,
+                                               CGFloat startAngle,
+                                               CGFloat endAngle) {
+    CGFloat innerR = MAX(4.0, radius - halfThickness);
+    CGFloat outerR = radius + halfThickness;
+
+    CGPoint endCapCenter = CGPointMake(center.x + cos(endAngle) * radius,
+                                       center.y + sin(endAngle) * radius);
+    CGPoint startCapCenter = CGPointMake(center.x + cos(startAngle) * radius,
+                                         center.y + sin(startAngle) * radius);
+
     UIBezierPath *path = [UIBezierPath bezierPath];
+    // 外弧：startAngle -> endAngle（顺时针）
     [path addArcWithCenter:center radius:outerR startAngle:startAngle endAngle:endAngle clockwise:YES];
+    // 末端半圆端帽：外点(endAngle) -> 内点(endAngle + PI)（顺时针）
+    [path addArcWithCenter:endCapCenter radius:halfThickness startAngle:endAngle endAngle:endAngle + (CGFloat)M_PI clockwise:YES];
+    // 内弧：endAngle -> startAngle（逆时针）
     [path addArcWithCenter:center radius:innerR startAngle:endAngle endAngle:startAngle clockwise:NO];
+    // 始端半圆端帽：内点(startAngle + PI) -> 外点(startAngle)（顺时针）
+    [path addArcWithCenter:startCapCenter radius:halfThickness startAngle:startAngle + (CGFloat)M_PI endAngle:startAngle clockwise:YES];
     [path closePath];
     return path;
 }
@@ -31,12 +46,14 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
     BOOL _active;
     BOOL _facingLeft;
     BOOL _darkMode;
+    BOOL _landscape;
     LCOrbitWheelTier _tier;
     NSInteger _hoverIndex;
     CGPoint _center;
     CGFloat _innerRadius;
     CGFloat _radius;
     CGFloat _outerRadius;
+    CGFloat _halfThickness;
     CGFloat _baseAngle;
     CGFloat _halfAngle;
     CGFloat _iconSize;
@@ -46,14 +63,16 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
     UIColor *_accent;
     UIView *_view;
     UIView *_scrimView;
+    UIView *_ringShadowHost;
     UIVisualEffectView *_glassRingView;
     CAShapeLayer *_ringRimLayer;
-    CAShapeLayer *_sectorHighlightLayer;
+    UIView *_hoverHaloView;
     CAShapeLayer *_homeArcLayer;
-    UIView *_centerAnchorDot;
 
-    // 悬浮名称胶囊 HUD
+    // 悬浮名称胶囊 HUD（外层投影 + 内层毛玻璃自适应宽度）
+    UIView *_hudShadowHost;
     UIVisualEffectView *_hudPill;
+    UIView *_hudAccentDot;
     UILabel *_hudTitleLabel;
     UILabel *_hudSubLabel;
 
@@ -103,52 +122,55 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
     _lastHapticIndex = NSNotFound;
     _lastHapticAt = 0;
 
-    // 判定贴右边还是贴左边：靠近右边则向左侧展开（facingLeft = YES，中心角 = PI）
+    _landscape = (bounds.size.width > bounds.size.height + 1.0);
     _facingLeft = (center.x > bounds.size.width * 0.5);
 
     UIEdgeInsets safe = hostView.safeAreaInsets;
-    BOOL landscape = (bounds.size.width > bounds.size.height + 1.0);
-    CGFloat minSafeY = MAX(landscape ? 24.0 : 52.0, safe.top + (landscape ? 18.0 : 36.0));
-    CGFloat maxSafeY = bounds.size.height - MAX(landscape ? 24.0 : 44.0, safe.bottom + (landscape ? 18.0 : 36.0));
-    CGFloat clampedY = WClamp(center.y, minSafeY, MAX(minSafeY, maxSafeY));
-    // 圆心紧贴物理触发边缘，防止全面屏横屏对称 safeAreaInsets 把转盘圆心往内推偏离微珠
-    CGFloat edgeX = _facingLeft ? (bounds.size.width - 8.0) : 8.0;
-    _center = CGPointMake(edgeX, clampedY);
-
     NSUInteger count = _items.count;
-    // 根据槽位数动态调节半径与图标尺寸，兼顾单手拇指覆盖半径与清晰度
-    _iconSize = (count <= 5) ? 44.0 : (count <= 6 ? 40.0 : 36.0);
-    _radius = (count <= 5) ? 106.0 : (count <= 6 ? 114.0 : 122.0);
-    // 防止横向空间不足（如分屏或小屏）导致越界
-    CGFloat maxHorizontal = bounds.size.width - safe.left - safe.right - 34.0;
-    _radius = MIN(_radius, MAX(76.0, maxHorizontal - _iconSize * 0.65));
-    _innerRadius = MAX(42.0, _radius - _iconSize * 0.72);
-    _outerRadius = _radius + _iconSize * 0.72;
 
-    // 计算扇角范围，并在贴近屏幕顶部或底部时自动偏转中心角，确保 100% 不裁切
-    CGFloat idealSpan = MIN((CGFloat)M_PI * 0.84, (CGFloat)M_PI * (0.44 + 0.065 * count));
-    _halfAngle = idealSpan * 0.5;
+    // 横竖屏差异化尺寸：横屏垂向空间紧凑，适当收拢半径与图标，确保 100% 落入安全区不裁切
+    CGFloat availH = MAX(180.0, bounds.size.height - safe.top - safe.bottom - (_landscape ? 24.0 : 48.0));
+    if (_landscape) {
+        _iconSize = (count <= 5) ? 40.0 : (count <= 6 ? 36.0 : 34.0);
+        CGFloat wantR = (count <= 5) ? 98.0 : (count <= 6 ? 104.0 : 110.0);
+        _radius = MIN(wantR, MAX(74.0, availH * 0.34));
+    } else {
+        _iconSize = (count <= 5) ? 44.0 : (count <= 6 ? 40.0 : 36.0);
+        _radius = (count <= 5) ? 108.0 : (count <= 6 ? 116.0 : 124.0);
+    }
+    CGFloat maxHorizontal = bounds.size.width - safe.left - safe.right - 36.0;
+    _radius = MIN(_radius, MAX(72.0, maxHorizontal - _iconSize * 0.70));
+
+    _halfThickness = _iconSize * 0.68; // 图标外留出一圈舒适匀称的玻璃呼吸感边距
+    _innerRadius = MAX(38.0, _radius - _halfThickness);
+    _outerRadius = _radius + _halfThickness;
+
+    // 限制最大半角，保证两端半圆端帽自然内收在屏幕内部，绝不顶到物理边缘外
+    CGFloat maxHalf = _landscape ? ((CGFloat)M_PI * 0.33) : ((CGFloat)M_PI * 0.37);
+    CGFloat stepAngle = (_iconSize + 10.0) / MAX(60.0, _radius);
+    CGFloat idealHalf = (count > 1) ? (stepAngle * (CGFloat)(count - 1) * 0.5) : 0.22;
+    _halfAngle = MIN(maxHalf, MAX(0.32, idealHalf));
+
+    // 圆心紧贴物理触发边，垂向安全限幅确保顶部与底部半圆端帽全部在屏幕内
+    CGFloat capReachY = sin(_halfAngle) * _radius + _halfThickness + 10.0;
+    CGFloat minCenterY = safe.top + (_landscape ? 10.0 : 20.0) + capReachY;
+    CGFloat maxCenterY = bounds.size.height - safe.bottom - (_landscape ? 10.0 : 20.0) - capReachY;
+    CGFloat clampedY = (maxCenterY < minCenterY)
+        ? (bounds.size.height * 0.5)
+        : WClamp(center.y, minCenterY, maxCenterY);
+    // 圆心落在物理边缘（不再向内缩 59pt），C 形弧形胶囊正好围绕手指从边缘展开
+    CGFloat edgeX = _facingLeft ? (bounds.size.width - 2.0) : 2.0;
+    _center = CGPointMake(edgeX, clampedY);
     _baseAngle = _facingLeft ? (CGFloat)M_PI : 0.0;
 
-    CGFloat topSpace = _center.y - (safe.top + 28.0);
-    CGFloat botSpace = (bounds.size.height - safe.bottom - 28.0) - _center.y;
-    CGFloat needVertical = _outerRadius + 10.0;
-    if (topSpace < needVertical || botSpace < needVertical) {
-        CGFloat maxUp = acos(WClamp(topSpace / needVertical, -1.0, 1.0));
-        CGFloat maxDown = acos(WClamp(botSpace / needVertical, -1.0, 1.0));
-        // 上边界允许的最大偏移角 vs 下边界允许的最大偏移角
-        CGFloat upAvail = (CGFloat)M_PI_2 - maxUp;
-        CGFloat downAvail = (CGFloat)M_PI_2 - maxDown;
-        CGFloat totalAvail = MAX(0.7, upAvail + downAvail);
-        if (totalAvail < _halfAngle * 2.0) {
-            _halfAngle = totalAvail * 0.5;
-        }
-        // 计算垂直偏移：facingLeft=YES 时，角度 > PI 向上（sin < 0），< PI 向下（sin > 0）
-        CGFloat bias = (downAvail - upAvail) * 0.45;
-        if (_facingLeft) {
-            _baseAngle = (CGFloat)M_PI - bias;
-        } else {
-            _baseAngle = bias;
+    // 如果极端小屏下垂直空间仍偏紧，自动微调中心偏转角防止端帽出界
+    CGFloat topSpace = _center.y - (safe.top + 12.0);
+    CGFloat botSpace = (bounds.size.height - safe.bottom - 12.0) - _center.y;
+    if (topSpace < capReachY || botSpace < capReachY) {
+        CGFloat usableHalf = MIN(topSpace, botSpace) - _halfThickness - 4.0;
+        if (usableHalf > 20.0 && usableHalf < _radius) {
+            CGFloat safeHalfAngle = asin(WClamp(usableHalf / _radius, 0.2, 0.96));
+            _halfAngle = MIN(_halfAngle, safeHalfAngle);
         }
     }
 
@@ -166,21 +188,20 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
     [hostView addSubview:container];
     _view = container;
 
-    // 1. 极淡背景压暗遮罩，提升转盘前景对比度
+    // 1. 柔和压暗遮罩，凸显前景液态玻璃转盘
     UIView *scrim = [[UIView alloc] initWithFrame:bounds];
-    scrim.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:_darkMode ? 0.20 : 0.10];
+    scrim.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:_darkMode ? 0.22 : 0.12];
     scrim.alpha = 0;
     [container addSubview:scrim];
     _scrimView = scrim;
 
-    // 2. 构建毛玻璃扇环主体 + 描边 + 高亮扇叶 + 环外回桌面引导弧
+    // 2. 构建圆润弧形玻璃胶囊 + 高光描边 + 柔和选中光斑 + 克制的外环返回引导弧
     [self buildRingInView:container];
 
-    // 3. 构建中心锚点圆与槽位图标
-    [self buildCenterDotInView:container];
+    // 3. 构建槽位图标（移除多余压在微珠上的中心圆点）
     [self buildIconsInView:container];
 
-    // 4. 构建悬浮胶囊 HUD 提示
+    // 4. 构建自适应悬浮胶囊 HUD
     [self buildHudPillInView:container];
 
     // 5. 弹性绽放入场动画
@@ -191,10 +212,8 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
 - (CGFloat)angleForIndex:(NSInteger)index {
     NSUInteger count = _items.count;
     if (count <= 1) return _baseAngle;
-    CGFloat t = (CGFloat)index / (CGFloat)(count - 1); // 0 -> 1
-    // 统一视觉从上到下排列：
-    // facingLeft=YES 时，顶部是 _baseAngle + _halfAngle (sin < 0)，底部是 _baseAngle - _halfAngle (sin > 0)
-    // facingLeft=NO  时，顶部是 _baseAngle - _halfAngle (sin < 0)，底部是 _baseAngle + _halfAngle (sin > 0)
+    CGFloat t = (CGFloat)index / (CGFloat)(count - 1);
+    // 统一从上到下排列
     CGFloat start = _facingLeft ? (_baseAngle + _halfAngle) : (_baseAngle - _halfAngle);
     CGFloat end   = _facingLeft ? (_baseAngle - _halfAngle) : (_baseAngle + _halfAngle);
     return start + (end - start) * t;
@@ -207,85 +226,87 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
 }
 
 - (void)buildRingInView:(UIView *)container {
-    CGFloat padAngle = 0.14; // 两端略微留出舒适留白弧
-    CGFloat a1 = _baseAngle - _halfAngle - padAngle;
-    CGFloat a2 = _baseAngle + _halfAngle + padAngle;
-    UIBezierPath *ringPath = WCreateAnnularSectorPath(_center, _innerRadius, _outerRadius, a1, a2);
+    // 端帽本身已向两端延伸 _halfThickness，因此起止角直接对齐首尾槽位中心即可形成圆润饱满的胶囊！
+    CGFloat a1 = _baseAngle - _halfAngle;
+    CGFloat a2 = _baseAngle + _halfAngle;
+    UIBezierPath *pillPath = WCreateRoundedArcPillPath(_center, _radius, _halfThickness, a1, a2);
 
-    // 原生毛玻璃容器
-    UIBlurEffectStyle style = _darkMode ? UIBlurEffectStyleSystemChromeMaterialDark : UIBlurEffectStyleSystemChromeMaterialLight;
+    // 外层投影宿主（避免被 mask 裁掉投影）
+    UIView *shadowHost = [[UIView alloc] initWithFrame:container.bounds];
+    shadowHost.backgroundColor = UIColor.clearColor;
+    shadowHost.layer.shadowColor = UIColor.blackColor.CGColor;
+    shadowHost.layer.shadowOpacity = _darkMode ? 0.42 : 0.22;
+    shadowHost.layer.shadowRadius = 16.0;
+    shadowHost.layer.shadowOffset = CGSizeMake(0, 6);
+    shadowHost.layer.shadowPath = pillPath.CGPath;
+    [container addSubview:shadowHost];
+    _ringShadowHost = shadowHost;
+
+    // 原生毛玻璃弧形胶囊
+    UIBlurEffectStyle style = _darkMode ? UIBlurEffectStyleSystemChromeMaterialDark : UIBlurEffectStyleSystemThinMaterialLight;
     UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:style]];
-    glass.frame = container.bounds;
+    glass.frame = shadowHost.bounds;
     glass.overrideUserInterfaceStyle = _darkMode ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
 
-    // 轻微主题色调着染，让毛玻璃更有层次
     UIView *tintView = [[UIView alloc] initWithFrame:glass.bounds];
-    tintView.backgroundColor = [_accent colorWithAlphaComponent:_darkMode ? 0.10 : 0.06];
+    tintView.backgroundColor = _darkMode
+        ? [UIColor.blackColor colorWithAlphaComponent:0.18]
+        : [UIColor.whiteColor colorWithAlphaComponent:0.18];
     [glass.contentView addSubview:tintView];
 
     CAShapeLayer *mask = [CAShapeLayer layer];
-    mask.path = ringPath.CGPath;
+    mask.path = pillPath.CGPath;
     glass.layer.mask = mask;
-    [container addSubview:glass];
+    [shadowHost addSubview:glass];
     _glassRingView = glass;
 
-    // 高亮扇叶层（位于毛玻璃之上、图标之下）
-    CAShapeLayer *highlight = [CAShapeLayer layer];
-    highlight.fillColor = [_accent colorWithAlphaComponent:_darkMode ? 0.34 : 0.22].CGColor;
-    highlight.strokeColor = [_accent colorWithAlphaComponent:_darkMode ? 0.72 : 0.50].CGColor;
-    highlight.lineWidth = 1.2;
-    highlight.opacity = 0;
-    [container.layer addSublayer:highlight];
-    _sectorHighlightLayer = highlight;
+    // 柔和圆角高亮光斑（命中槽位时平滑滑动到对应图标背后）
+    CGFloat haloSize = _iconSize + 14.0;
+    UIView *halo = [[UIView alloc] initWithFrame:CGRectMake(0, 0, haloSize, haloSize)];
+    halo.layer.cornerRadius = haloSize * 0.30;
+    halo.layer.cornerCurve = kCACornerCurveContinuous;
+    halo.backgroundColor = [_accent colorWithAlphaComponent:_darkMode ? 0.34 : 0.22];
+    halo.layer.borderWidth = 1.0;
+    halo.layer.borderColor = [_accent colorWithAlphaComponent:_darkMode ? 0.68 : 0.45].CGColor;
+    halo.alpha = 0;
+    [container addSubview:halo];
+    _hoverHaloView = halo;
 
-    // 细腻高光外框描边 + 轻投影
+    // 极细玻璃高光内描边
     CAShapeLayer *rim = [CAShapeLayer layer];
-    rim.path = ringPath.CGPath;
+    rim.path = pillPath.CGPath;
     rim.fillColor = UIColor.clearColor.CGColor;
-    rim.strokeColor = [UIColor.whiteColor colorWithAlphaComponent:_darkMode ? 0.28 : 0.58].CGColor;
+    rim.strokeColor = [UIColor.whiteColor colorWithAlphaComponent:_darkMode ? 0.26 : 0.65].CGColor;
     rim.lineWidth = 0.85;
-    rim.shadowColor = UIColor.blackColor.CGColor;
-    rim.shadowOpacity = _darkMode ? 0.40 : 0.16;
-    rim.shadowRadius = 14.0;
-    rim.shadowOffset = CGSizeMake(0, 4);
-    rim.shadowPath = ringPath.CGPath;
     [container.layer addSublayer:rim];
     _ringRimLayer = rim;
 
-    // 环外「滑回桌面」指示虚线弧（仅在 homeGap > 0 时绘制）
+    // 环外「滑回主页」克制引导弧：角度略收于胶囊之内，确保 100% 不冲出屏幕顶边/底边
     if (_homeGap > 4.0) {
         CGFloat homeR = _outerRadius + _homeGap;
+        CGFloat arcHalf = _halfAngle * 0.86;
+        // 进一步限制外环弧线不越过屏幕顶部/底部安全边界
+        CGFloat maxArcSinTop = (_center.y - container.safeAreaInsets.top - 10.0) / homeR;
+        CGFloat maxArcSinBot = (container.bounds.size.height - container.safeAreaInsets.bottom - 10.0 - _center.y) / homeR;
+        CGFloat maxArcSin = WClamp(MIN(maxArcSinTop, maxArcSinBot), 0.15, 0.95);
+        arcHalf = MIN(arcHalf, asin(maxArcSin));
+
         UIBezierPath *homeArc = [UIBezierPath bezierPathWithArcCenter:_center
                                                                radius:homeR
-                                                           startAngle:a1 + 0.08
-                                                             endAngle:a2 - 0.08
+                                                           startAngle:_baseAngle - arcHalf
+                                                             endAngle:_baseAngle + arcHalf
                                                             clockwise:YES];
         CAShapeLayer *homeLayer = [CAShapeLayer layer];
         homeLayer.path = homeArc.CGPath;
         homeLayer.fillColor = UIColor.clearColor.CGColor;
-        homeLayer.strokeColor = [UIColor.whiteColor colorWithAlphaComponent:_darkMode ? 0.25 : 0.35].CGColor;
-        homeLayer.lineWidth = 2.0;
+        homeLayer.strokeColor = [UIColor.whiteColor colorWithAlphaComponent:0.38].CGColor;
+        homeLayer.lineWidth = 1.5;
         homeLayer.lineCap = kCALineCapRound;
-        homeLayer.lineDashPattern = @[@5, @7];
+        homeLayer.lineDashPattern = @[@4, @6];
         homeLayer.opacity = 0.0;
         [container.layer addSublayer:homeLayer];
         _homeArcLayer = homeLayer;
     }
-}
-
-- (void)buildCenterDotInView:(UIView *)container {
-    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 14)];
-    dot.center = _center;
-    dot.layer.cornerRadius = 7;
-    dot.backgroundColor = [_accent colorWithAlphaComponent:0.85];
-    dot.layer.borderWidth = 2.0;
-    dot.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:0.9].CGColor;
-    dot.layer.shadowColor = _accent.CGColor;
-    dot.layer.shadowOpacity = 0.5;
-    dot.layer.shadowRadius = 6;
-    dot.layer.shadowOffset = CGSizeZero;
-    [container addSubview:dot];
-    _centerAnchorDot = dot;
 }
 
 - (void)buildIconsInView:(UIView *)container {
@@ -295,10 +316,10 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
         UIView *slot = [[UIView alloc] initWithFrame:CGRectMake(0, 0, _iconSize, _iconSize)];
         slot.center = _center;
         slot.alpha = 0;
-        slot.layer.cornerRadius = _iconSize * 0.26;
+        slot.layer.cornerRadius = _iconSize * 0.25;
         slot.layer.cornerCurve = kCACornerCurveContinuous;
         slot.layer.shadowColor = UIColor.blackColor.CGColor;
-        slot.layer.shadowOpacity = _darkMode ? 0.35 : 0.16;
+        slot.layer.shadowOpacity = _darkMode ? 0.34 : 0.18;
         slot.layer.shadowRadius = 5.0;
         slot.layer.shadowOffset = CGSizeMake(0, 2);
 
@@ -307,17 +328,23 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
             customIcon.frame = slot.bounds;
             customIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             customIcon.userInteractionEnabled = NO;
+            customIcon.layer.cornerRadius = slot.layer.cornerRadius;
+            customIcon.layer.cornerCurve = kCACornerCurveContinuous;
+            customIcon.clipsToBounds = YES;
+            // 极淡边界描边，让纯白或浅灰图标在毛玻璃上也清晰有轮廓
+            customIcon.layer.borderWidth = 0.5;
+            customIcon.layer.borderColor = (_darkMode ? [UIColor.whiteColor colorWithAlphaComponent:0.18]
+                                                      : [UIColor.blackColor colorWithAlphaComponent:0.08]).CGColor;
             [slot addSubview:customIcon];
         } else {
-            // 特殊动作槽位（回主页 / 切回上个 App / 常亮开关等）
             NSString *symbol = item[@"symbol"] ?: @"app.fill";
             UIColor *tint = item[@"badgeColor"] ?: _accent;
             UIView *bg = [[UIView alloc] initWithFrame:slot.bounds];
-            bg.backgroundColor = [tint colorWithAlphaComponent:_darkMode ? 0.88 : 0.92];
+            bg.backgroundColor = [tint colorWithAlphaComponent:_darkMode ? 0.90 : 0.94];
             bg.layer.cornerRadius = slot.layer.cornerRadius;
             bg.layer.cornerCurve = kCACornerCurveContinuous;
-            bg.layer.borderWidth = 0.8;
-            bg.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:0.45].CGColor;
+            bg.layer.borderWidth = 0.75;
+            bg.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:0.42].CGColor;
             [slot addSubview:bg];
 
             UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:_iconSize * 0.44
@@ -329,8 +356,22 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
             [bg addSubview:iv];
         }
 
-        // 若该槽位携带小角标（例如“切回上个 App”显示上个 App 的小标识或“运行中”绿点）
-        if ([item[@"running"] boolValue]) {
+        // 「切回上个 App」专属右下角精致蓝色回返角标
+        if ([item[@"isPrevApp"] boolValue]) {
+            CGFloat bSide = 16.0;
+            UIView *badge = [[UIView alloc] initWithFrame:CGRectMake(_iconSize - bSide + 2, _iconSize - bSide + 2, bSide, bSide)];
+            badge.backgroundColor = [UIColor colorWithRed:0.14 green:0.52 blue:0.98 alpha:1.0];
+            badge.layer.cornerRadius = bSide * 0.5;
+            badge.layer.borderWidth = 1.4;
+            badge.layer.borderColor = UIColor.whiteColor.CGColor;
+            UIImageSymbolConfiguration *bCfg = [UIImageSymbolConfiguration configurationWithPointSize:8.5 weight:UIImageSymbolWeightBold];
+            UIImageView *bIv = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"arrow.uturn.backward" withConfiguration:bCfg]];
+            bIv.frame = CGRectInset(badge.bounds, 3, 3);
+            bIv.contentMode = UIViewContentModeScaleAspectFit;
+            bIv.tintColor = UIColor.whiteColor;
+            [badge addSubview:bIv];
+            [slot addSubview:badge];
+        } else if ([item[@"running"] boolValue]) {
             UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(_iconSize - 9, 2, 7, 7)];
             dot.backgroundColor = [UIColor colorWithRed:0.20 green:0.84 blue:0.42 alpha:1.0];
             dot.layer.cornerRadius = 3.5;
@@ -345,59 +386,105 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
 }
 
 - (void)buildHudPillInView:(UIView *)container {
-    UIBlurEffectStyle style = _darkMode ? UIBlurEffectStyleSystemThickMaterialDark : UIBlurEffectStyleSystemThickMaterialLight;
+    UIView *shadowHost = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 146, 42)];
+    shadowHost.backgroundColor = UIColor.clearColor;
+    shadowHost.layer.shadowColor = UIColor.blackColor.CGColor;
+    shadowHost.layer.shadowOpacity = _darkMode ? 0.36 : 0.16;
+    shadowHost.layer.shadowRadius = 12.0;
+    shadowHost.layer.shadowOffset = CGSizeMake(0, 4);
+    shadowHost.alpha = 0;
+
+    UIBlurEffectStyle style = _darkMode ? UIBlurEffectStyleSystemChromeMaterialDark : UIBlurEffectStyleSystemThickMaterialLight;
     UIVisualEffectView *pill = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:style]];
-    pill.frame = CGRectMake(0, 0, 152, 42);
+    pill.frame = shadowHost.bounds;
+    pill.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     pill.layer.cornerRadius = 21.0;
     pill.layer.cornerCurve = kCACornerCurveContinuous;
     pill.clipsToBounds = YES;
-    pill.layer.borderWidth = 0.75;
-    pill.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:_darkMode ? 0.24 : 0.55].CGColor;
-    pill.alpha = 0;
+    pill.layer.borderWidth = 0.65;
+    pill.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:_darkMode ? 0.22 : 0.65].CGColor;
+    [shadowHost addSubview:pill];
 
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 5, 128, 18)];
+    UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(14, 17, 7, 7)];
+    dot.layer.cornerRadius = 3.5;
+    dot.backgroundColor = _accent;
+    [pill.contentView addSubview:dot];
+    _hudAccentDot = dot;
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(26, 5, 108, 18)];
     title.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     title.textColor = _darkMode ? UIColor.whiteColor : UIColor.labelColor;
-    title.textAlignment = NSTextAlignmentCenter;
+    title.textAlignment = NSTextAlignmentLeft;
     title.lineBreakMode = NSLineBreakByTruncatingTail;
-    title.text = @"拖动选择";
+    title.text = @"滑动选择";
     [pill.contentView addSubview:title];
     _hudTitleLabel = title;
 
-    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(12, 23, 128, 14)];
+    UILabel *sub = [[UILabel alloc] initWithFrame:CGRectMake(26, 23, 108, 14)];
     sub.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
     sub.textColor = _darkMode ? [UIColor.whiteColor colorWithAlphaComponent:0.65]
                               : [UIColor.blackColor colorWithAlphaComponent:0.55];
-    sub.textAlignment = NSTextAlignmentCenter;
+    sub.textAlignment = NSTextAlignmentLeft;
     sub.text = @"松手取消";
     [pill.contentView addSubview:sub];
     _hudSubLabel = sub;
 
-    // 放在转盘上方或下方安全位置，避免被手指遮挡
-    CGRect bounds = container.bounds;
-    UIEdgeInsets safe = container.safeAreaInsets;
-    CGFloat hudX = _facingLeft ? MAX(safe.left + 86.0, _center.x - _radius * 0.88)
-                               : MIN(bounds.size.width - safe.right - 86.0, _center.x + _radius * 0.88);
-    CGFloat preferTopY = _center.y - _outerRadius - 34.0;
-    CGFloat hudY = (preferTopY > safe.top + 32.0) ? preferTopY : MIN(bounds.size.height - safe.bottom - 34.0, _center.y + _outerRadius + 34.0);
-    pill.center = CGPointMake(WClamp(hudX, safe.left + 82.0, bounds.size.width - safe.right - 82.0), hudY);
-    [container addSubview:pill];
+    [container addSubview:shadowHost];
+    _hudShadowHost = shadowHost;
     _hudPill = pill;
+    [self layoutHudPillWithTitle:@"滑动选择" subtitle:@"松手取消" accentColor:[_accent colorWithAlphaComponent:0.7]];
+}
+
+- (void)layoutHudPillWithTitle:(NSString *)title subtitle:(NSString *)subtitle accentColor:(UIColor *)dotColor {
+    if (!_hudShadowHost || !_view) return;
+    _hudTitleLabel.text = title;
+    _hudSubLabel.text = subtitle;
+    _hudAccentDot.backgroundColor = dotColor ?: _accent;
+
+    CGFloat w1 = [title sizeWithAttributes:@{NSFontAttributeName: _hudTitleLabel.font}].width;
+    CGFloat w2 = [subtitle sizeWithAttributes:@{NSFontAttributeName: _hudSubLabel.font}].width;
+    CGFloat pillW = WClamp(ceil(MAX(w1, w2)) + 42.0, 118.0, 188.0);
+    CGFloat pillH = 42.0;
+
+    CGRect bounds = _view.bounds;
+    UIEdgeInsets safe = _view.safeAreaInsets;
+
+    // 横屏放到转盘正内侧，彻底避开视频底部字幕/进度条和顶部时间栏；竖屏优先放转盘上方或下方
+    CGFloat hudX, hudY;
+    if (_landscape) {
+        CGFloat inward = _outerRadius + (_homeGap > 4.0 ? MIN(_homeGap, 32.0) : 12.0) + pillW * 0.5 + 14.0;
+        hudX = _facingLeft ? (_center.x - inward) : (_center.x + inward);
+        hudX = WClamp(hudX, safe.left + pillW * 0.5 + 12.0, bounds.size.width - safe.right - pillW * 0.5 - 12.0);
+        hudY = WClamp(_center.y, safe.top + 36.0, bounds.size.height - safe.bottom - 36.0);
+    } else {
+        hudX = _facingLeft ? MAX(safe.left + pillW * 0.5 + 12.0, _center.x - _radius * 0.85)
+                           : MIN(bounds.size.width - safe.right - pillW * 0.5 - 12.0, _center.x + _radius * 0.85);
+        hudX = WClamp(hudX, safe.left + pillW * 0.5 + 12.0, bounds.size.width - safe.right - pillW * 0.5 - 12.0);
+        CGFloat topCandidate = _center.y - sin(_halfAngle) * _radius - _halfThickness - 34.0;
+        hudY = (topCandidate > safe.top + 28.0)
+            ? topCandidate
+            : MIN(bounds.size.height - safe.bottom - 30.0, _center.y + sin(_halfAngle) * _radius + _halfThickness + 34.0);
+    }
+
+    _hudShadowHost.bounds = CGRectMake(0, 0, pillW, pillH);
+    _hudShadowHost.center = CGPointMake(hudX, hudY);
+    _hudTitleLabel.frame = CGRectMake(26, 5, pillW - 38, 18);
+    _hudSubLabel.frame = CGRectMake(26, 23, pillW - 38, 14);
 }
 
 - (void)animateIn {
     BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
-    _glassRingView.alpha = 0;
+    _ringShadowHost.alpha = 0;
     _ringRimLayer.opacity = 0;
-    _hudPill.transform = CGAffineTransformMakeScale(0.88, 0.88);
+    _hudShadowHost.transform = CGAffineTransformMakeScale(0.90, 0.90);
 
     if (reduceMotion) {
         _scrimView.alpha = 1;
-        _glassRingView.alpha = 1;
+        _ringShadowHost.alpha = 1;
         _ringRimLayer.opacity = 1;
-        _homeArcLayer.opacity = 0.55;
-        _hudPill.alpha = 1;
-        _hudPill.transform = CGAffineTransformIdentity;
+        _homeArcLayer.opacity = 0.16;
+        _hudShadowHost.alpha = 1;
+        _hudShadowHost.transform = CGAffineTransformIdentity;
         for (NSUInteger i = 0; i < _iconViews.count; i++) {
             _iconViews[i].center = [self iconCenterAtIndex:(NSInteger)i radialOffset:0];
             _iconViews[i].alpha = 1;
@@ -407,11 +494,11 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
 
     [UIView animateWithDuration:0.20 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
         self->_scrimView.alpha = 1.0;
-        self->_glassRingView.alpha = 1.0;
+        self->_ringShadowHost.alpha = 1.0;
         self->_ringRimLayer.opacity = 1.0;
-        self->_homeArcLayer.opacity = 0.45;
-        self->_hudPill.alpha = 1.0;
-        self->_hudPill.transform = CGAffineTransformIdentity;
+        self->_homeArcLayer.opacity = 0.16;
+        self->_hudShadowHost.alpha = 1.0;
+        self->_hudShadowHost.transform = CGAffineTransformIdentity;
     } completion:nil];
 
     for (NSUInteger i = 0; i < _iconViews.count; i++) {
@@ -419,9 +506,9 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
         CGPoint dest = [self iconCenterAtIndex:(NSInteger)i radialOffset:0];
         slot.transform = CGAffineTransformMakeScale(0.45, 0.45);
         [UIView animateWithDuration:0.32
-                              delay:0.016 * i
-             usingSpringWithDamping:0.72
-              initialSpringVelocity:0.65
+                              delay:0.014 * i
+             usingSpringWithDamping:0.74
+              initialSpringVelocity:0.60
                             options:UIViewAnimationOptionAllowUserInteraction
                          animations:^{
             slot.center = dest;
@@ -449,7 +536,6 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
         nextIndex = NSNotFound;
     } else {
         nextTier = LCOrbitWheelTierItem;
-        // 计算当前角度并找出最接近的槽位（带滞后角防抖）
         CGFloat rawAngle = atan2(dy, dx);
         if (_facingLeft && rawAngle < 0) {
             rawAngle += (CGFloat)(2.0 * M_PI);
@@ -464,7 +550,6 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
                 best = (NSInteger)i;
             }
         }
-        // 滞后防抖：若之前已选中相邻项，需要越过边界至少 kWheelHysteresisRad 才切换
         if (_tier == LCOrbitWheelTierItem && _hoverIndex != NSNotFound &&
             _hoverIndex < (NSInteger)_items.count && best != _hoverIndex) {
             CGFloat oldA = [self angleForIndex:_hoverIndex];
@@ -476,6 +561,22 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
         nextIndex = best;
     }
 
+    // 外环引导弧按接近程度渐显：未接近外环时几乎隐形，向外拉近时平滑浮现
+    if (_homeArcLayer) {
+        if (nextTier == LCOrbitWheelTierHome) {
+            _homeArcLayer.strokeColor = _accent.CGColor;
+            _homeArcLayer.lineWidth = 2.6;
+            _homeArcLayer.lineDashPattern = nil; // 触发后变为优雅实光弧
+            _homeArcLayer.opacity = 0.88;
+        } else {
+            CGFloat approach = WClamp((dist - _outerRadius) / MAX(12.0, _homeGap), 0.0, 1.0);
+            _homeArcLayer.strokeColor = [UIColor.whiteColor colorWithAlphaComponent:0.45].CGColor;
+            _homeArcLayer.lineWidth = 1.5;
+            _homeArcLayer.lineDashPattern = @[@4, @6];
+            _homeArcLayer.opacity = 0.14 + approach * 0.45;
+        }
+    }
+
     BOOL changed = (nextTier != _tier) || (nextIndex != _hoverIndex);
     _tier = nextTier;
     _hoverIndex = nextIndex;
@@ -485,81 +586,66 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
 }
 
 - (void)reflectSelectionState {
-    // 1. 更新高亮扇叶
-    if (_tier == LCOrbitWheelTierItem && _hoverIndex != NSNotFound && _hoverIndex < (NSInteger)_items.count) {
-        CGFloat step = (_items.count > 1) ? ((_halfAngle * 2.0) / (CGFloat)(_items.count - 1)) : 0.42;
-        CGFloat halfSlice = MIN(0.32, step * 0.48);
-        CGFloat a = [self angleForIndex:_hoverIndex];
-        UIBezierPath *slice = WCreateAnnularSectorPath(_center, _innerRadius + 2.0, _outerRadius - 2.0, a - halfSlice, a + halfSlice);
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        _sectorHighlightLayer.path = slice.CGPath;
-        _sectorHighlightLayer.opacity = 1.0;
-        [CATransaction commit];
-    } else {
-        _sectorHighlightLayer.opacity = 0.0;
-    }
-
-    // 2. 更新环外回桌面虚线弧状态
-    if (_homeArcLayer) {
-        BOOL homeActive = (_tier == LCOrbitWheelTierHome);
-        _homeArcLayer.strokeColor = homeActive
-            ? _accent.CGColor
-            : [UIColor.whiteColor colorWithAlphaComponent:_darkMode ? 0.25 : 0.35].CGColor;
-        _homeArcLayer.lineWidth = homeActive ? 3.5 : 2.0;
-        _homeArcLayer.opacity = homeActive ? 0.95 : 0.45;
-    }
-
-    // 3. 更新图标磁吸放大 / 退让动效
     BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
-    void (^applyIcons)(void) = ^{
+    BOOL hasItem = (_tier == LCOrbitWheelTierItem && _hoverIndex != NSNotFound && _hoverIndex < (NSInteger)_items.count);
+    CGPoint targetHaloCenter = hasItem ? [self iconCenterAtIndex:_hoverIndex radialOffset:5.0] : _center;
+
+    void (^applyVisuals)(void) = ^{
+        self->_hoverHaloView.alpha = hasItem ? 1.0 : 0.0;
+        if (hasItem) {
+            self->_hoverHaloView.center = targetHaloCenter;
+            self->_hoverHaloView.transform = CGAffineTransformMakeScale(1.12, 1.12);
+        } else {
+            self->_hoverHaloView.transform = CGAffineTransformMakeScale(0.85, 0.85);
+        }
+
         for (NSUInteger i = 0; i < self->_iconViews.count; i++) {
             UIView *slot = self->_iconViews[i];
-            BOOL selected = (self->_tier == LCOrbitWheelTierItem && (NSInteger)i == self->_hoverIndex);
-            CGFloat offset = selected ? 6.0 : 0.0;
+            BOOL selected = (hasItem && (NSInteger)i == self->_hoverIndex);
+            CGFloat offset = selected ? 5.0 : 0.0;
             slot.center = [self iconCenterAtIndex:(NSInteger)i radialOffset:offset];
             if (selected) {
-                slot.transform = CGAffineTransformMakeScale(1.22, 1.22);
+                slot.transform = CGAffineTransformMakeScale(1.20, 1.20);
                 slot.alpha = 1.0;
-                slot.layer.shadowOpacity = self->_darkMode ? 0.55 : 0.28;
+                slot.layer.shadowOpacity = self->_darkMode ? 0.50 : 0.26;
                 slot.layer.shadowRadius = 9.0;
             } else {
-                CGFloat dimScale = (self->_tier == LCOrbitWheelTierItem) ? 0.93 : 1.0;
+                CGFloat dimScale = hasItem ? 0.94 : 1.0;
                 slot.transform = CGAffineTransformMakeScale(dimScale, dimScale);
-                slot.alpha = (self->_tier == LCOrbitWheelTierHome) ? 0.55 : ((self->_tier == LCOrbitWheelTierItem) ? 0.78 : 0.95);
-                slot.layer.shadowOpacity = self->_darkMode ? 0.32 : 0.14;
+                slot.alpha = (self->_tier == LCOrbitWheelTierHome) ? 0.68 : (hasItem ? 0.82 : 0.98);
+                slot.layer.shadowOpacity = self->_darkMode ? 0.30 : 0.16;
                 slot.layer.shadowRadius = 5.0;
             }
         }
     };
+
     if (reduceMotion) {
-        applyIcons();
+        applyVisuals();
     } else {
         [UIView animateWithDuration:0.20
                               delay:0
              usingSpringWithDamping:0.74
-              initialSpringVelocity:0.6
+              initialSpringVelocity:0.60
                             options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
-                         animations:applyIcons
+                         animations:applyVisuals
                          completion:nil];
     }
 
-    // 4. 更新悬浮胶囊 HUD 文案与强调边框
     if (_tier == LCOrbitWheelTierHome) {
-        _hudTitleLabel.text = @"返回主页";
-        _hudSubLabel.text = @"松手立即返回 LiveContainer";
-        _hudPill.layer.borderColor = [_accent colorWithAlphaComponent:0.85].CGColor;
-        [self fireTierHaptic:0.65];
-    } else if (_tier == LCOrbitWheelTierItem && _hoverIndex != NSNotFound && _hoverIndex < (NSInteger)_items.count) {
+        [self layoutHudPillWithTitle:@"返回主页" subtitle:@"松手返回 LC" accentColor:_accent];
+        [self fireTierHaptic:0.62];
+    } else if (hasItem) {
         NSDictionary *item = _items[_hoverIndex];
-        _hudTitleLabel.text = item[@"title"] ?: @"应用";
-        _hudSubLabel.text = item[@"subtitle"] ?: @"松手打开";
-        _hudPill.layer.borderColor = [_accent colorWithAlphaComponent:0.65].CGColor;
+        NSString *t = item[@"title"] ?: @"应用";
+        NSString *sub = item[@"subtitle"] ?: @"松手打开";
+        UIColor *dotColor = [item[@"running"] boolValue]
+            ? [UIColor colorWithRed:0.20 green:0.84 blue:0.42 alpha:1.0]
+            : (item[@"badgeColor"] ?: _accent);
+        [self layoutHudPillWithTitle:t subtitle:sub accentColor:dotColor];
         [self fireHoverHapticForIndex:_hoverIndex];
     } else {
-        _hudTitleLabel.text = @"拖动选择";
-        _hudSubLabel.text = _homeGap > 4.0 ? @"松手取消 · 拖出外环回主页" : @"松手取消";
-        _hudPill.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:_darkMode ? 0.24 : 0.55].CGColor;
+        NSString *hint = _homeGap > 4.0 ? @"松手取消 · 外拉回主页" : @"松手取消";
+        [self layoutHudPillWithTitle:@"滑动选择" subtitle:hint accentColor:[_accent colorWithAlphaComponent:0.65]];
     }
 }
 
@@ -612,7 +698,7 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
     [UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
         closingView.alpha = 0.0;
         if (selectedSlot) {
-            selectedSlot.transform = CGAffineTransformMakeScale(1.36, 1.36);
+            selectedSlot.transform = CGAffineTransformMakeScale(1.32, 1.32);
         }
     } completion:^(BOOL finished) {
         (void)finished;
@@ -634,12 +720,14 @@ static UIBezierPath *WCreateAnnularSectorPath(CGPoint center,
     }
     _view = nil;
     _scrimView = nil;
+    _ringShadowHost = nil;
     _glassRingView = nil;
     _ringRimLayer = nil;
-    _sectorHighlightLayer = nil;
+    _hoverHaloView = nil;
     _homeArcLayer = nil;
-    _centerAnchorDot = nil;
+    _hudShadowHost = nil;
     _hudPill = nil;
+    _hudAccentDot = nil;
     _hudTitleLabel = nil;
     _hudSubLabel = nil;
     _items = nil;

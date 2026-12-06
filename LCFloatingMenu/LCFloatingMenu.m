@@ -31,7 +31,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.1.3"
+#define FM_MENU_VERSION @"1.1.4"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -7417,19 +7417,23 @@ static BOOL sHasAttemptedAutoLaunch=NO;
     NSMutableArray<NSDictionary *> *result = [NSMutableArray arrayWithCapacity:(NSUInteger)maxSlots];
     NSMutableSet<NSString *> *usedKeys = [NSMutableSet set];
 
-    // 1. 若开启且存在上一个真实活跃的 App，放进首位作为“Alt+Tab 秒切”顺手槽
+    // 1. 若开启且存在上一个真实活跃的 App，放进首位作为“Alt+Tab 秒切”顺手槽（直接展示上个 App 真实图标 + 蓝色回返角标）
     NSDictionary *prevApp = BoolPref(@"wheelIncludePrevApp", YES) ? [self fm_previousSwitchableApp] : nil;
     if(prevApp && (NSInteger)result.count < maxSlots - 1) {
         NSString *pk = FMAppKey(prevApp);
         if(pk.length) [usedKeys addObject:pk];
-        [result addObject:@{
+        UIView *prevIcon = [self iconViewForApp:prevApp size:44];
+        NSMutableDictionary *entry = [@{
             @"identity": LCOrbitWheelPreviousAppIdentity,
             @"title": prevApp[@"title"] ?: @"上个应用",
-            @"subtitle": @"松手秒切回上个 App",
+            @"subtitle": @"松手秒切上个 App",
             @"symbol": @"arrow.uturn.backward.circle.fill",
-            @"badgeColor": [UIColor colorWithRed:0.20 green:0.56 blue:0.98 alpha:1.0],
+            @"badgeColor": [UIColor colorWithRed:0.14 green:0.52 blue:0.98 alpha:1.0],
+            @"isPrevApp": @YES,
             @"app": prevApp
-        }];
+        } mutableCopy];
+        if(prevIcon) entry[@"iconView"] = prevIcon;
+        [result addObject:entry];
     }
 
     // 2. 依次填入收藏与应用列表中的常用可启动 App（保留 1 槽给“返回主页”）
@@ -7459,7 +7463,7 @@ static BOOL sHasAttemptedAutoLaunch=NO;
     [result addObject:@{
         @"identity": LCOrbitWheelHomeIdentity,
         @"title": @"返回主页",
-        @"subtitle": @"松手返回 LiveContainer",
+        @"subtitle": @"松手返回 LC",
         @"symbol": @"house.fill",
         @"badgeColor": [UIColor colorWithRed:0.98 green:0.58 blue:0.18 alpha:1.0]
     }];

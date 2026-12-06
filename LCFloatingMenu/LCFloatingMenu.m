@@ -31,7 +31,7 @@
 
 // Semantic version is maintained here; the exact source commit is embedded
 // automatically by LCOrbit/Build/build.sh for reliable update comparison.
-#define FM_MENU_VERSION @"1.1.0"
+#define FM_MENU_VERSION @"1.1.1"
 #ifndef FM_BUILD_COMMIT
 #define FM_BUILD_COMMIT @"unknown"
 #endif
@@ -2137,6 +2137,9 @@ static void FMPopItems(NSArray<NSDictionary *> *items,NSArray<UIView *> *divider
 @property(nonatomic,assign) BOOL orbPokedInLandscape;
 @property(nonatomic,assign) BOOL panUsesWheel;
 @property(nonatomic,assign) BOOL holdArmed;
+@property(nonatomic,assign) BOOL holdDidDrag;
+@property(nonatomic,assign) BOOL holdOpenedSettings;
+@property(nonatomic,assign) CGPoint holdStartPoint;
 @property(nonatomic,strong) NSTimer *holdArmTimer;
 @property(nonatomic,assign) NSUInteger holdGeneration;
 @property(nonatomic,copy) NSArray<NSDictionary *> *wheelItems;
@@ -2201,6 +2204,9 @@ static void FMPopItems(NSArray<NSDictionary *> *items,NSArray<UIView *> *divider
 - (void)openBuiltinSideStore;
 - (void)goHome;
 - (UILabel *)label:(NSString *)text size:(CGFloat)size weight:(UIFontWeight)weight;
+- (CGRect)orbFrame;
+- (void)drawOrb;
+- (void)openSettings;
 @end
 
 @interface FMManager (FMEnhancements)
@@ -2209,7 +2215,9 @@ static void FMPopItems(NSArray<NSDictionary *> *items,NSArray<UIView *> *divider
 - (void)fm_revealOrbFromHotspot;
 - (void)fm_resetOrbPosition;
 - (void)fm_cancelHoldArmTimer;
-- (void)fm_startHoldArmTimer;
+- (void)fm_startHoldAutoSettingsTimer;
+- (void)fm_moveOrbToPoint:(CGPoint)p;
+- (void)fm_finishOrbReposition;
 - (NSArray<NSDictionary *> *)fm_buildWheelItems;
 - (void)fm_commitWheelSelection:(LCOrbitWheelSelection)selection;
 - (NSDictionary *)fm_previousSwitchableApp;
@@ -2813,7 +2821,8 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
         tap.numberOfTapsRequired=2;[button addGestureRecognizer:tap];
     } else [button addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
     UILongPressGestureRecognizer *hold=[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(hold:)];
-    hold.minimumPressDuration=.55;
+    hold.minimumPressDuration=BoolPref(@"gestureTiered",NO)?Clamp(FloatPref(@"gestureHoldSeconds",0.40),0.20,1.00):.55;
+    hold.allowableMovement=14.0;
     [button addGestureRecognizer:hold];
     UIPanGestureRecognizer *pan=[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(pan:)];
     pan.delaysTouchesBegan = NO;
@@ -2825,11 +2834,76 @@ static UIImage *FMLogoBadgeImage(CGFloat diameter) {
     [self applyOrbUpdateIndicator];
 }
 - (void)hold:(UILongPressGestureRecognizer *)gesture {
-    if(gesture.state!=UIGestureRecognizerStateBegan) return;
-    if(BoolPref(@"gestureTiered",NO)) return; // 分级手势由 holdArmTimer 统一管理按住拖动与松手开设置
-    FMHaptic(UIImpactFeedbackStyleMedium,.55);
-    FMLog(@"settings-gesture",@"orb-long-press");
-    [self openSettings];
+    if(!BoolPref(@"gestureTiered",NO)) {
+        if(gesture.state!=UIGestureRecognizerStateBegan) return;
+        FMHaptic(UIImpactFeedbackStyleMedium,.55);
+        FMLog(@"settings-gesture",@"orb-long-press");
+        [self openSettings];
+        return;
+    }
+    // 分级手势模式：按住达标震动解锁，松手不动（或继续长按 0.55s）打开设置，拖动则自由换位
+    CGPoint p=[gesture locationInView:self.overlayView];
+    if(gesture.state==UIGestureRecognizerStateBegan) {
+        if(self.panUsesWheel || self.isOpen || _morphActive) return;
+        [self cancelOrbFade];
+        self.orbFaded=NO;
+        self.orb.alpha=1;
+        self.holdArmed=YES;
+        self.holdDidDrag=NO;
+        self.holdOpenedSettings=NO;
+        self.holdStartPoint=p;
+        FMLog(@"hold-buzz",@"tiered-long-press-armed");
+        FMHaptic(UIImpactFeedbackStyleMedium,.55);
+        if(!UIAccessibilityIsReduceMotionEnabled()) {
+            [UIView animateWithDuration:0.12 animations:^{
+                self.orb.transform=CGAffineTransformMakeScale(1.14,1.14);
+            }];
+        }
+        [self fm_startHoldAutoSettingsTimer];
+    } else if(gesture.state==UIGestureRecognizerStateChanged) {
+        if(!self.holdArmed || self.holdOpenedSettings) return;
+        if(!self.holdDidDrag && hypot(p.x-self.holdStartPoint.x,p.y-self.holdStartPoint.y)>=10.0) {
+            self.holdDidDrag=YES;
+            _isPanning=YES;
+            [self fm_cancelHoldArmTimer];
+            self.orb.transform=CGAffineTransformIdentity;
+            [self stopDropletPull];
+            if(_dropletPanelPrepared) [self removePanel];
+            if(_morphActive) [self abortDrawerMorph];
+        }
+        if(self.holdDidDrag) {
+            [self fm_moveOrbToPoint:p];
+        }
+    } else if(gesture.state==UIGestureRecognizerStateEnded) {
+        [self fm_cancelHoldArmTimer];
+        BOOL wasArmed=self.holdArmed;
+        BOOL didDrag=self.holdDidDrag;
+        BOOL alreadyOpened=self.holdOpenedSettings;
+        self.holdArmed=NO;
+        self.holdDidDrag=NO;
+        self.holdOpenedSettings=NO;
+        self.orb.transform=CGAffineTransformIdentity;
+        if(didDrag) {
+            _isPanning=NO;
+            [self fm_finishOrbReposition];
+        } else if(wasArmed && !alreadyOpened) {
+            FMLog(@"hold-open",@"tiered-hold-release-settings");
+            [self openSettings];
+        }
+    } else if(gesture.state==UIGestureRecognizerStateCancelled || gesture.state==UIGestureRecognizerStateFailed) {
+        [self fm_cancelHoldArmTimer];
+        BOOL didDrag=self.holdDidDrag;
+        self.holdArmed=NO;
+        self.holdDidDrag=NO;
+        self.holdOpenedSettings=NO;
+        self.orb.transform=CGAffineTransformIdentity;
+        if(didDrag) {
+            _isPanning=NO;
+            [self drawOrb];
+        } else {
+            [self scheduleOrbFade];
+        }
+    }
 }
 - (void)holdPanel:(UILongPressGestureRecognizer *)gesture {
     if(gesture.state!=UIGestureRecognizerStateBegan) return;
@@ -3036,11 +3110,6 @@ static CGFloat FMDropletPullDistance(CGFloat inward,CGFloat scale) {
         _panIsRepositioning=NO;
         _panIsInwardPull=NO;
         self.panUsesWheel=NO;
-        self.holdArmed=NO;
-        [self fm_cancelHoldArmTimer];
-        if(BoolPref(@"gestureTiered",NO)) {
-            [self fm_startHoldArmTimer];
-        }
         [self cancelOrbFade];
         self.orbFaded=NO;
         self.orb.alpha=1;
@@ -3061,11 +3130,9 @@ static CGFloat FMDropletPullDistance(CGFloat inward,CGFloat scale) {
         // 模式判定（将向内拉出与沿边缘上下滑动明确分离）：
         if(!_panIsRepositioning && !_panIsInwardPull && !self.panUsesWheel) {
             if(tiered) {
-                // 分级手势模式：未达到按住时长前只允许向内拉出转盘/快滑，防游戏或滑屏误拖微珠
-                if(self.holdArmed && hypot(p.x - _panStartPoint.x, p.y - _panStartPoint.y) >= 8.0) {
-                    _panIsRepositioning = YES;
-                } else if(inwardDist >= 12.0 && inwardDist > verticalDist * 0.85) {
-                    [self fm_cancelHoldArmTimer];
+                // 分级手势模式：拖动换位与长按设置由 UILongPressGestureRecognizer 统一接管；
+                // 直接拖动仅允许向内拉出毛玻璃转盘或快滑回主页，彻底防止沿边缘上下误拖微珠
+                if(inwardDist >= 12.0 && inwardDist > verticalDist * 0.85) {
                     if(wheelEnabled) {
                         self.panUsesWheel = YES;
                         self.wheelItems = [self fm_buildWheelItems];
@@ -3079,9 +3146,6 @@ static CGFloat FMDropletPullDistance(CGFloat inward,CGFloat scale) {
                     } else {
                         _panIsInwardPull = YES;
                     }
-                } else if(verticalDist >= 26.0 && !self.holdArmed) {
-                    // 未按住达标就上下大滑，取消按住计时防误触
-                    [self fm_cancelHoldArmTimer];
                 }
             } else {
                 int intent=FMBeadPanIntent(inwardDist,verticalDist);
@@ -3176,17 +3240,11 @@ static CGFloat FMDropletPullDistance(CGFloat inward,CGFloat scale) {
         CGFloat finalVerticalDist = fabs(p.y - _panStartPoint.y);
         CGFloat finalTotalDist = hypot(p.x - _panStartPoint.x, p.y - _panStartPoint.y);
         
-        [self fm_cancelHoldArmTimer];
         if(self.panUsesWheel) {
             self.panUsesWheel = NO;
             LCOrbitWheelSelection sel = [[LCOrbitWheel sharedWheel] finishAndTeardown];
             [self fm_commitWheelSelection:sel];
             [self scheduleOrbFade];
-        } else if(BoolPref(@"gestureTiered",NO) && self.holdArmed && !_panIsRepositioning && finalTotalDist < 12.0) {
-            // 分级手势：按住达标后原地松手直接打开设置
-            self.holdArmed = NO;
-            FMLog(@"hold-open",@"tiered-hold-settings");
-            [self openSettings];
         } else if(_panIsRepositioning) {
             // === 移动位置模式：吸附最近边缘并按横竖屏分别持久化相对比例 ===
             self.holdArmed = NO;
@@ -7227,29 +7285,89 @@ static BOOL sHasAttemptedAutoLaunch=NO;
     self.holdArmTimer = nil;
 }
 
-- (void)fm_startHoldArmTimer {
+- (void)fm_startHoldAutoSettingsTimer {
     [self fm_cancelHoldArmTimer];
     NSUInteger gen = self.holdGeneration;
-    NSTimeInterval delay = Clamp(FloatPref(@"gestureHoldSeconds", 0.40), 0.20, 1.00);
     __weak typeof(self) weakSelf = self;
-    self.holdArmTimer = [NSTimer scheduledTimerWithTimeInterval:delay repeats:NO block:^(NSTimer *timer) {
+    // 兼容“一直长按不松手等设置弹出来”的旧习惯：解锁后再原地按住 0.55s 自动弹出设置
+    self.holdArmTimer = [NSTimer scheduledTimerWithTimeInterval:0.55 repeats:NO block:^(NSTimer *timer) {
         (void)timer;
         FMManager *strong = weakSelf;
-        if(!strong || strong.holdGeneration != gen || strong.panUsesWheel || !strong.orb) return;
-        strong.holdArmed = YES;
-        FMLog(@"hold-buzz", [NSString stringWithFormat:@"delay=%.2f", delay]);
-        FMHaptic(UIImpactFeedbackStyleMedium, .58);
-        if(!UIAccessibilityIsReduceMotionEnabled()) {
-            [UIView animateWithDuration:0.12 animations:^{
-                strong.orb.transform = CGAffineTransformMakeScale(1.14, 1.14);
-            } completion:^(BOOL f) {
-                (void)f;
-                [UIView animateWithDuration:0.14 animations:^{
-                    strong.orb.transform = CGAffineTransformIdentity;
-                }];
-            }];
-        }
+        if(!strong || strong.holdGeneration != gen || !strong.holdArmed || strong.holdDidDrag || strong.holdOpenedSettings) return;
+        strong.holdOpenedSettings = YES;
+        strong.holdArmed = NO;
+        strong.orb.transform = CGAffineTransformIdentity;
+        FMLog(@"hold-open", @"tiered-hold-auto-settings");
+        FMHaptic(UIImpactFeedbackStyleLight, .45);
+        [strong openSettings];
     }];
+}
+
+- (void)fm_moveOrbToPoint:(CGPoint)p {
+    if(!self.orb || !self.window) return;
+    [self.orb viewWithTag:9204].alpha=0;
+    CGFloat w=self.window.bounds.size.width,h=self.window.bounds.size.height;
+    FMHandleMetrics pill=FMOrbHandleMetrics(YES);
+    CGFloat orbW=FMHandleFrameSize(pill).width,orbH=FMHandleFrameSize(pill).height;
+    UIEdgeInsets safe=self.window.safeAreaInsets;
+    CGFloat minX=orbW*.5,maxX=MAX(minX,w-orbW*.5);
+    CGFloat minY=MAX(60,safe.top+6)+orbH/2;
+    CGFloat maxY=MAX(minY,h-MAX(36,safe.bottom+8)-orbH/2);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.orb.bounds=CGRectMake(0,0,orbW,orbH);
+    UIView *bead=[self.orb viewWithTag:9202];
+    bead.frame=self.orb.bounds;
+    FMApplyOrbOutline(self.orb,FMNotchFamilyPath(FMHandleNotchParams(pill,1,0,0)));
+    FMLayoutOrbCapsule(bead, self.left);
+    for(CALayer *layer in bead.layer.sublayers)
+        if([layer.name isEqualToString:@"fm.orb.capsule"]) layer.opacity=1;
+    self.orbUpdateLine.hidden=NO;
+    CGFloat scale=FMOrbScale();
+    CGFloat beadReach=FMOrbStyleValue(@"orbHandleReach")*scale;
+    CGFloat baseGap=!FMOrbHandleIsCapsule() ? FMOrbStyleValue(@"orbDropletBase")*scale : 0;
+    CGFloat centerX=self.left ? (baseGap + beadReach*.5) : (beadReach*.5);
+    self.orbUpdateLine.center=CGPointMake(centerX,orbH*.5);
+    [CATransaction commit];
+    self.orb.center=CGPointMake(Clamp(p.x,minX,maxX),Clamp(p.y,minY,maxY));
+}
+
+- (void)fm_finishOrbReposition {
+    if(!self.orb || !self.window) return;
+    BOOL isLandscape = (self.window.bounds.size.width > self.window.bounds.size.height + 1.0);
+    self.left=self.orb.center.x<self.window.bounds.size.width*.5;
+    ((FMHitButton *)self.orb).docksLeft=self.left;
+    CGFloat ratio=Clamp(self.orb.center.y/self.window.bounds.size.height, isLandscape?.15:.10, isLandscape?.85:.90);
+    if(isLandscape) {
+        self.orbYLandscape=ratio;
+        SetPref(@"orbYLandscape",@(ratio));
+    } else {
+        self.orbY=ratio;
+        SetPref(@"orbY",@(ratio));
+    }
+    SetPref(@"onLeft",@(self.left));
+    if(UIAccessibilityIsReduceMotionEnabled()) {
+        [self drawOrb];
+        return;
+    }
+    UIButton *dragged=self.orb;
+    CGPoint destination=CGPointMake(CGRectGetMidX([self orbFrame]), CGRectGetMidY([self orbFrame]));
+    [UIView animateWithDuration:FMOrbStyleValue(@"orbSnapDuration") delay:0 usingSpringWithDamping:FMOrbStyleValue(@"orbSnapDamping")
+        initialSpringVelocity:.25 options:UIViewAnimationOptionBeginFromCurrentState
+        animations:^{dragged.center=destination;}
+        completion:^(BOOL finished){
+            if(!finished || self.orb!=dragged) return;
+            UIView *capsule=[dragged snapshotViewAfterScreenUpdates:NO];
+            capsule.frame=dragged.frame;capsule.userInteractionEnabled=NO;
+            [self.overlayView addSubview:capsule];
+            [self drawOrb];
+            UIButton *docked=self.orb;
+            CGFloat alpha=docked.alpha;docked.alpha=0;
+            [UIView animateWithDuration:FMOrbStyleValue(@"orbSnapDuration")*.8
+                delay:0 options:UIViewAnimationOptionCurveEaseInOut|UIViewAnimationOptionAllowUserInteraction
+                animations:^{capsule.alpha=0;docked.alpha=alpha;}
+                completion:^(BOOL done){[capsule removeFromSuperview];}];
+        }];
 }
 
 - (NSDictionary *)fm_previousSwitchableApp {
